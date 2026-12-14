@@ -1,0 +1,2 @@
+# Optional CPU transcription engine. Model assets are installed separately; no startup download.
+faster-whisper>=1.0,<2

@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://verseai.local/schemas/karaoke-1.0.json",
+  "title": "VerseAI Karaoke Timing",
+  "description": "Selected-section relative and original-song timestamps for lyric highlighting.",
+  "type": "object",
+  "required": ["schema_version", "timebase", "section_offset_seconds", "alignment_status", "segments"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "timebase": {"const": "seconds"},
+    "section_offset_seconds": {"type": "number", "minimum": 0},
+    "duration_seconds": {"type": "number", "exclusiveMinimum": 0},
+    "source_start_seconds": {"type": "number", "minimum": 0},
+    "alignment_status": {"enum": ["word_timestamps", "segment_timestamps_only"]},
+    "language": {"type": "object"},
+    "supplied_lyrics_validation": {"type": "object"},
+    "segments": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/segment"}
+    }
+  },
+  "$defs": {
+    "timedText": {
+      "type": "object",
+      "required": ["text", "start_seconds", "end_seconds", "original_start_seconds", "original_end_seconds"],
+      "properties": {
+        "text": {"type": "string"},
+        "start_seconds": {"type": "number", "minimum": 0},
+        "end_seconds": {"type": "number", "minimum": 0},
+        "original_start_seconds": {"type": "number", "minimum": 0},
+        "original_end_seconds": {"type": "number", "minimum": 0},
+        "confidence": {"type": ["number", "null"]}
+      }
+    },
+    "word": {
+      "allOf": [
+        {"$ref": "#/$defs/timedText"},
+        {"type": "object", "properties": {"confidence": {"type": ["number", "null"], "minimum": 0, "maximum": 1}}}
+      ]
+    },
+    "segment": {
+      "allOf": [
+        {"$ref": "#/$defs/timedText"},
+        {"type": "object", "required": ["words"], "properties": {"words": {"type": "array", "items": {"$ref": "#/$defs/word"}}}}
+      ]
+    }
+  }
+}
