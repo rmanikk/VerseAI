@@ -92,12 +92,55 @@ def acknowledge(job_id: str):
     return result
 
 
+@router.post("/jobs/{job_id}/release-source")
+def release_source(job_id: str):
+    """VerseServer calls after the Flow review/revision lifecycle is finished."""
+    result = manager.release_source(job_id)
+
+    if result is None:
+        raise HTTPException(
+            404,
+            detail={"code": "JOB_NOT_FOUND", "message": "Job was not found."},
+        )
+
+    if not result["released"]:
+        raise HTTPException(
+            409,
+            detail={
+                "code": "SOURCE_RELEASE_NOT_ALLOWED",
+                "message": "A job in this revision history is still active.",
+                "active_jobs": result["active_jobs"],
+            },
+        )
+
+    return {"job_id": job_id, **result}
+
+
 @router.post("/jobs/{job_id}/revisions",status_code=202)
 def revise(job_id: str, body: RevisionRequest, idempotency_key: str|None=Header(default=None,alias="Idempotency-Key")):
     revision=body.model_dump()
     idem=idempotency_key or f"revision:{job_id}:{body.revision_idempotency_key}"
     new_id,replay=manager.revise(job_id,revision,idem)
-    if new_id == "": raise HTTPException(409,detail={"code":"REVISION_NOT_ALLOWED","message":"Only completed or failed jobs can be revised."})
-    if new_id is None: raise HTTPException(404,detail={"code":"JOB_NOT_FOUND","message":"Job was not found."})
+    if new_id == "source_released":
+        raise HTTPException(
+            409,
+            detail={
+                "code": "SOURCE_AUDIO_RELEASED",
+                "message": "The original audio has been released; this job can no longer be revised.",
+            },
+        )
+    if new_id == "":
+        raise HTTPException(
+            409,
+            detail={
+                "code": "REVISION_NOT_ALLOWED",
+                "message": "Only completed or failed jobs can be revised.",
+            },
+        )
+    if new_id is None:
+        raise HTTPException(
+            404,
+            detail={"code": "JOB_NOT_FOUND", "message": "Job was not found."},
+        )
     row=manager.get(new_id)
     return {"job_id":new_id,"parent_job_id":job_id,"request_id":row["request_id"],"status":row["status"],"status_url":f"/v1/jobs/{new_id}","idempotent_replay":replay}

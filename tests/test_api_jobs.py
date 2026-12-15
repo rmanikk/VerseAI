@@ -65,16 +65,145 @@ class ApiRouteTests(unittest.TestCase):
         new_id,_=manager.revise(completed_id,{"reason":"general","feedback":"retry"},"revision-key")
         self.assertTrue(new_id)
 
-    def test_acknowledgement_removes_temporary_files(self):
+    def test_acknowledgement_removes_rendered_files_but_preserves_source_audio(self):
         base=Path(self.tmp.name); audio=base/"input.wav"; audio.write_bytes(b"audio")
         job_id,_=manager.create("flow",None,{"target_duration_seconds":30},audio)
         manager.update(job_id,status="COMPLETED",result={"video":{}})
         row=manager.get(job_id); payload=__import__("json").loads(row["payload"])
         Path(payload["attempt_dir"]).mkdir(parents=True)
         (Path(payload["attempt_dir"])/"lyric_reel.mp4").write_bytes(b"video")
-        manager.acknowledge(job_id)
-        self.assertFalse(audio.exists())
+
+        result=manager.acknowledge(job_id)
+
+        self.assertEqual(result["source_audio"],"retained_until_expiration")
+        self.assertTrue(audio.exists())
         self.assertFalse(Path(payload["attempt_dir"]).exists())
+
+        revision_id,replay=manager.revise(
+            job_id,
+            {"reason":"general","feedback":"Please correct the video."},
+            "revision-after-acknowledgement",
+        )
+
+        self.assertTrue(revision_id)
+        self.assertFalse(replay)
+
+        revision=manager.get(revision_id)
+        revision_payload=__import__("json").loads(revision["payload"])
+        self.assertEqual(Path(revision_payload["audio_path"]),audio)
+        self.assertTrue(audio.exists())
+
+    def test_expired_unreleased_job_keeps_original_audio(self):
+        from datetime import datetime, timedelta, timezone
+
+        base = Path(self.tmp.name)
+        audio = base / "long_review.wav"
+        audio.write_bytes(b"audio")
+
+        job_id, _ = manager.create(
+            "flow-long-review", None, {"target_duration_seconds": 30}, audio
+        )
+        manager.update(job_id, status="COMPLETED", result={"video": {}})
+
+        old = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
+        with manager.db() as db:
+            db.execute("UPDATE jobs SET updated_at=? WHERE job_id=?", (old, job_id))
+
+        manager.cleanup_expired()
+
+        self.assertTrue(audio.exists())
+        self.assertTrue(manager.get(job_id))
+
+    def test_source_release_covers_entire_revision_history(self):
+        base = Path(self.tmp.name)
+        audio = base / "revision_source.wav"
+        audio.write_bytes(b"audio")
+
+        first, _ = manager.create(
+            "flow-revisions", None, {"target_duration_seconds": 30}, audio
+        )
+        manager.update(first, status="COMPLETED", result={"video": {}})
+
+        second, _ = manager.revise(
+            first,
+            {"reason": "general", "feedback": "First correction"},
+            "revision-one",
+        )
+        manager.update(second, status="COMPLETED", result={"video": {}})
+
+        third, _ = manager.revise(
+            second,
+            {"reason": "general", "feedback": "Second correction"},
+            "revision-two",
+        )
+        manager.update(third, status="COMPLETED", result={"video": {}})
+
+        result = manager.release_source(second)
+
+        self.assertTrue(result["released"])
+        self.assertEqual(result["root_job_id"], first)
+        self.assertEqual(result["jobs_released"], 3)
+        self.assertFalse(audio.exists())
+
+        for job_id in (first, second, third):
+            self.assertIsNotNone(manager.get(job_id)["source_released_at"])
+
+        # Releasing again is safe.
+        replay = manager.release_source(first)
+        self.assertTrue(replay["released"])
+
+    def test_revision_rejected_after_source_release(self):
+        base = Path(self.tmp.name)
+        audio = base / "released_source.wav"
+        audio.write_bytes(b"audio")
+
+        job_id, _ = manager.create(
+            "flow-released", None, {"target_duration_seconds": 30}, audio
+        )
+        manager.update(job_id, status="COMPLETED", result={"video": {}})
+
+        released = manager.release_source(job_id)
+        self.assertTrue(released["released"])
+        self.assertFalse(audio.exists())
+
+        revision_id, replay = manager.revise(
+            job_id,
+            {"reason": "general", "feedback": "Too late"},
+            "revision-after-release",
+        )
+
+        self.assertEqual(revision_id, "source_released")
+        self.assertFalse(replay)
+
+        with manager.db() as db:
+            count = db.execute(
+                "SELECT COUNT(*) FROM jobs WHERE parent_job_id=?",
+                (job_id,),
+            ).fetchone()[0]
+
+        self.assertEqual(count, 0)
+
+    def test_source_release_rejected_while_revision_is_active(self):
+        base = Path(self.tmp.name)
+        audio = base / "active_revision.wav"
+        audio.write_bytes(b"audio")
+
+        first, _ = manager.create(
+            "flow-active", None, {"target_duration_seconds": 30}, audio
+        )
+        manager.update(first, status="COMPLETED", result={"video": {}})
+
+        second, _ = manager.revise(
+            first,
+            {"reason": "general", "feedback": "Correction"},
+            "active-revision",
+        )
+
+        result = manager.release_source(first)
+
+        self.assertFalse(result["released"])
+        self.assertIn(second, result["active_jobs"])
+        self.assertTrue(audio.exists())
 
     def test_auth_rejects_missing_secret_configuration(self):
         old=security.settings
