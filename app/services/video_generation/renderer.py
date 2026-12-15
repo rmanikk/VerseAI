@@ -51,8 +51,7 @@ def render(audio_path, karaoke, out_path, width, height, fps, font="", backgroun
     bg_path.write_bytes(f"P6\\n{width} {height}\\n255\\n".encode()+pixels)
     cmd=[settings.ffmpeg,"-y","-v","error","-loop","1","-framerate",str(fps),"-i",bg_path.name,"-ss",f"{karaoke['source_start_seconds']:.3f}","-i",str(audio_path),"-t",f"{karaoke['duration_seconds']:.3f}","-vf",f"ass={ass_path.name}","-map","0:v:0","-map","1:a:0","-c:v","libx264","-preset","ultrafast","-pix_fmt","yuv420p","-c:a","aac","-b:a","128k","-shortest",str(out_path)]
     try:
-        subprocess.run(cmd,cwd=out_path.parent,capture_output=True,text=True,timeout=max(120,int(karaoke["duration_seconds"]*8)),check=True)
+        subprocess.run(cmd,cwd=out_path.parent,capture_output=True,text=True,check=True)
     except FileNotFoundError as exc: raise RenderError("FFmpeg was not found. Install FFmpeg and add it to PATH.") from exc
-    except subprocess.TimeoutExpired as exc: raise RenderError("FFmpeg rendering timed out.") from exc
     except subprocess.CalledProcessError as exc: raise RenderError("FFmpeg rendering failed. Confirm the FFmpeg build includes libass, libfreetype and H.264 support.") from exc
     return {"path":str(out_path),"filename":out_path.name,"content_type":"video/mp4","width":width,"height":height,"duration_seconds":karaoke["duration_seconds"],"codec":"h264/aac","background_template":background}

@@ -1,2 +1,5 @@
 # Optional CPU transcription engine. Model assets are installed separately; no startup download.
 faster-whisper>=1.0,<2
+
+# faster-whisper 1.2.1 is incompatible with PyAV 19+
+av>=11,<19
