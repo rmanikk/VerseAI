@@ -4,7 +4,7 @@ from pydantic import BaseModel, Field, model_validator
 
 
 class JobOptions(BaseModel):
-    target_duration_seconds: float = Field(default=30, gt=0, le=90)
+    target_duration_seconds: float = Field(default=60, gt=0, le=60)
     start_seconds: float | None = Field(default=None, ge=0)
     end_seconds: float | None = Field(default=None, gt=0)
     category: str | None = Field(default=None, max_length=80)
