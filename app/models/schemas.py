@@ -8,6 +8,7 @@ class JobOptions(BaseModel):
     start_seconds: float | None = Field(default=None, ge=0)
     end_seconds: float | None = Field(default=None, gt=0)
     category: str | None = Field(default=None, max_length=80)
+    mood: str | None = Field(default=None, max_length=32)
     language: str | None = Field(default=None, max_length=32)
     lyrics: str | None = Field(default=None, max_length=20000)
     width: int = Field(default=720, ge=360, le=1080)
@@ -54,6 +55,7 @@ class RevisionRequest(BaseModel):
     start_seconds: float | None = Field(default=None, ge=0)
     end_seconds: float | None = Field(default=None, gt=0)
     category: str | None = Field(default=None, max_length=80)
+    mood: str | None = Field(default=None, max_length=32)
     language: str | None = Field(default=None, max_length=32)
 
     @model_validator(mode="after")
@@ -66,6 +68,6 @@ class RevisionRequest(BaseModel):
             raise ValueError("lyric revisions require corrected_lyrics or feedback")
         if self.reason == "incorrect_timestamp" and self.start_seconds is None:
             raise ValueError("incorrect_timestamp revisions require a new start_seconds and end_seconds")
-        if self.reason == "category_language" and not (self.category or self.language or self.feedback.strip()):
+        if self.reason == "category_language" and not (self.category or self.mood or self.language or self.feedback.strip()):
             raise ValueError("category_language revisions require category, language, or feedback")
         return self

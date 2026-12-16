@@ -10,6 +10,36 @@ from app.services.synchronization.aligner import normalize_segments, apply_suppl
 from app.services.video_generation.renderer import render
 
 
+def romanize_segments(segments, language):
+    language = str(language or "").lower().split("-")[0]
+
+    if language not in {"ne", "hi"}:
+        return
+
+    try:
+        from indic_transliteration import sanscript
+        from indic_transliteration.sanscript import transliterate
+    except ImportError as exc:
+        raise RuntimeError(
+            "Romanized Nepali/Hindi output requires indic-transliteration. "
+            "Install requirements-transcription.txt."
+        ) from exc
+
+    for segment in segments:
+        segment["text"] = transliterate(
+            str(segment.get("text", "")),
+            sanscript.DEVANAGARI,
+            sanscript.ITRANS,
+        ).lower()
+
+        for word in segment.get("words", []):
+            word["text"] = transliterate(
+                str(word.get("text", "")),
+                sanscript.DEVANAGARI,
+                sanscript.ITRANS,
+            ).lower()
+
+
 def process_job(payload, progress):
     source = Path(payload["audio_path"])
     if not source.is_file():
@@ -152,11 +182,19 @@ def process_job(payload, progress):
             "timings_source": timings_source,
         }
 
+    # Validation uses the original transcription before changing its script.
+    detected_language = str(
+        transcription_meta.get("detected_language") or ""
+    ).lower().split("-")[0]
+
+    romanize_segments(relative_segments, detected_language)
+
     progress("lyrics_alignment", 68)
 
     karaoke = normalize_segments(relative_segments, offset, duration)
     karaoke["duration_seconds"] = duration
     karaoke["source_start_seconds"] = offset
+    karaoke["mood"] = payload.get("mood")
     karaoke["language"] = {
         "category": payload.get("category"),
         "requested": payload.get("language"),
@@ -168,15 +206,8 @@ def process_job(payload, progress):
 
     progress("video_rendering", 76)
 
-    detected_language = str(
-        transcription_meta.get("detected_language") or ""
-    ).lower().split("-")[0]
-
-    video_font = (
-        "Noto Sans Devanagari"
-        if detected_language in {"ne", "hi"}
-        else "Fira Sans"
-    )
+    # Nepali/Hindi lyrics have been transliterated to Latin script.
+    video_font = "Fira Sans"
 
     video = render(
         source,
@@ -192,8 +223,17 @@ def process_job(payload, progress):
     progress("output_validation", 94)
     verified = probe_video(video["path"])
 
-    if abs(verified["duration_seconds"] - duration) > max(1.0, duration * 0.03):
-        raise ValueError("Rendered video duration did not match the selected lyric passage.")
+    duration_difference = abs(verified["duration_seconds"] - duration)
+    duration_tolerance = max(1.0, duration * 0.03)
+
+    if duration_difference > duration_tolerance:
+        raise ValueError(
+            "Rendered video duration mismatch: "
+            f"selected={duration:.3f}s, "
+            f"rendered={verified['duration_seconds']:.3f}s, "
+            f"difference={duration_difference:.3f}s, "
+            f"allowed={duration_tolerance:.3f}s."
+        )
 
     video.update(verified)
 

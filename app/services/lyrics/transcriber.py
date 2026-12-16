@@ -18,7 +18,23 @@ def transcribe(path, model_name, model_dir, compute_type, language=None):
         if not local.exists():
             raise TranscriptionError(f"Whisper model is not present at {local}. Follow the model setup instructions; automatic downloads are disabled.")
         _model=WhisperModel(str(local), device="cpu", compute_type=compute_type); _loaded_name=key
-    segments, info = _model.transcribe(str(path), language=language or None, word_timestamps=True, vad_filter=False, beam_size=3)
+    aliases = {
+        "nepali": "ne",
+        "hindi": "hi",
+        "english": "en",
+    }
+
+    language_key = str(language or "").strip().lower().replace("_", "-")
+    language_key = language_key.split("-")[0]
+    language_code = aliases.get(language_key, language_key or None)
+
+    segments, info = _model.transcribe(
+        str(path),
+        language=language_code,
+        word_timestamps=True,
+        vad_filter=False,
+        beam_size=5,
+    )
     out=[]
     for seg in segments:
         words=[]

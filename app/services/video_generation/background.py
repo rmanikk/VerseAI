@@ -6,14 +6,15 @@ from PIL import Image, ImageDraw, ImageFilter
 
 
 PALETTES = {
-    "night": ((8, 12, 38), (31, 28, 82), (116, 91, 220)),
-    "sad": ((12, 23, 48), (28, 67, 91), (91, 190, 210)),
-    "love": ((48, 12, 48), (104, 30, 72), (255, 126, 155)),
-    "happy": ((45, 27, 12), (132, 75, 26), (255, 195, 85)),
-    "party": ((27, 8, 43), (88, 18, 103), (255, 65, 166)),
-    "calm": ((8, 32, 38), (18, 77, 83), (83, 205, 177)),
-    "rain": ((10, 24, 42), (32, 57, 88), (105, 160, 210)),
-    "default": ((9, 17, 35), (35, 40, 78), (100, 177, 220)),
+    "night": ((5, 9, 28), (20, 22, 66), (139, 116, 255)),
+    "sad": ((7, 17, 35), (20, 48, 69), (104, 205, 225)),
+    "love": ((35, 8, 37), (83, 19, 59), (255, 130, 173)),
+    "happy": ((36, 20, 9), (105, 56, 19), (255, 205, 105)),
+    "party": ((20, 5, 35), (72, 12, 91), (255, 76, 183)),
+    "calm": ((5, 24, 30), (13, 62, 68), (91, 224, 192)),
+    "focus": ((5, 13, 27), (14, 39, 65), (93, 204, 239)),
+    "rain": ((6, 18, 34), (22, 43, 71), (123, 177, 235)),
+    "default": ((6, 13, 30), (23, 31, 62), (111, 190, 235)),
 }
 
 KEYWORDS = {
@@ -23,6 +24,7 @@ KEYWORDS = {
     "happy": ("happy", "smile", "sunshine", "joy", "beautiful", "dance"),
     "party": ("party", "tonight", "dance", "fire", "club", "wild"),
     "calm": ("peace", "calm", "breathe", "slow", "dream", "silence"),
+    "focus": ("focus", "work", "study", "concentrate", "mind", "clear"),
     "rain": ("rain", "storm", "cloud", "weather", "ocean", "sea"),
 }
 
@@ -33,15 +35,8 @@ def generate_background(karaoke, width, height, output_path):
         for segment in karaoke.get("segments", [])
     ).lower()
 
-    language_info = karaoke.get("language") or {}
-    category = str(
-        language_info.get("category")
-        or karaoke.get("category")
-        or karaoke.get("mood")
-        or ""
-    ).lower()
-
-    mood = category if category in PALETTES else "default"
+    requested_mood = str(karaoke.get("mood") or "").strip().lower()
+    mood = requested_mood if requested_mood in PALETTES else "default"
 
     if mood == "default":
         scores = {
@@ -53,9 +48,12 @@ def generate_background(karaoke, width, height, output_path):
 
     top, bottom, accent = PALETTES[mood]
 
-    seed = int(hashlib.sha256(text.encode("utf-8")).hexdigest()[:16], 16)
+    seed = int(hashlib.sha256(
+        f"{mood}:{text}".encode("utf-8")
+    ).hexdigest()[:16], 16)
     rng = random.Random(seed)
 
+    # Smooth cinematic vertical gradient.
     image = Image.new("RGB", (width, height))
     pixels = image.load()
 
@@ -69,61 +67,103 @@ def generate_background(karaoke, width, height, output_path):
         for x in range(width):
             pixels[x, y] = color
 
+    image = image.convert("RGBA")
+
+    # Large soft atmospheric light blooms.
     glow = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(glow)
 
-    for _ in range(5):
-        x = rng.randint(-width // 3, width)
-        y = rng.randint(-height // 4, height)
+    for _ in range(7):
+        x = rng.randint(-width // 3, width + width // 3)
+        y = rng.randint(-height // 4, height + height // 4)
         radius = rng.randint(width // 5, width // 2)
+        alpha = rng.randint(15, 38)
+
         draw.ellipse(
-            (x-radius, y-radius, x+radius, y+radius),
-            fill=(*accent, rng.randint(18, 48)),
+            (x - radius, y - radius, x + radius, y + radius),
+            fill=(*accent, alpha),
         )
 
-    glow = glow.filter(ImageFilter.GaussianBlur(width // 5))
-    image = Image.alpha_composite(image.convert("RGBA"), glow)
+    glow = glow.filter(ImageFilter.GaussianBlur(max(24, width // 5)))
+    image = Image.alpha_composite(image, glow)
 
+    # Fine atmospheric particles and restrained light trails.
     details = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(details)
 
-    for _ in range(65):
+    for _ in range(85):
         x = rng.randint(0, width)
         y = rng.randint(0, height)
-        radius = rng.choice((1, 2, 3, 4))
-        alpha = rng.randint(35, 125)
+        radius = rng.choice((1, 1, 2, 2, 3))
+        alpha = rng.randint(25, 95)
+
         draw.ellipse(
-            (x-radius, y-radius, x+radius, y+radius),
-            fill=(220, 235, 255, alpha),
+            (x - radius, y - radius, x + radius, y + radius),
+            fill=(225, 240, 255, alpha),
         )
 
-    # Subtle atmospheric rings around the outer frame.
-    for i in range(4):
-        inset = i * 32
-        draw.ellipse(
-            (inset, height * 0.15, width-inset, height * 0.85),
-            outline=(*accent, 22),
-            width=3,
+    for _ in range(9):
+        x = rng.randint(-width // 2, width)
+        y = rng.randint(0, height)
+        length = rng.randint(width // 5, width)
+        draw.line(
+            (x, y, x + length, y - rng.randint(15, 100)),
+            fill=(*accent, rng.randint(8, 24)),
+            width=rng.choice((1, 2)),
         )
 
     details = details.filter(ImageFilter.GaussianBlur(2))
     image = Image.alpha_composite(image, details)
 
-    # Dark translucent centre improves lyric readability.
-    shade = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    shade_draw = ImageDraw.Draw(shade)
-    shade_draw.rounded_rectangle(
-        (width * 0.06, height * 0.30, width * 0.94, height * 0.70),
-        radius=width // 12,
-        fill=(3, 8, 20, 48),
+    # Dark vignette around the edges.
+    vignette = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    vd = ImageDraw.Draw(vignette)
+
+    for inset in range(0, max(1, width // 2), max(1, width // 18)):
+        alpha = int(65 * (1 - inset / max(1, width // 2)))
+        vd.rounded_rectangle(
+            (inset, inset, width - inset, height - inset),
+            radius=max(8, width // 10),
+            outline=(0, 3, 13, alpha),
+            width=max(2, width // 70),
+        )
+
+    vignette = vignette.filter(ImageFilter.GaussianBlur(width // 16))
+    image = Image.alpha_composite(image, vignette)
+
+    # Subtle glass-like lyric-safe panel.
+    panel = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    pd = ImageDraw.Draw(panel)
+
+    bounds = (
+        int(width * 0.055),
+        int(height * 0.32),
+        int(width * 0.945),
+        int(height * 0.68),
     )
-    image = Image.alpha_composite(image, shade)
+
+    pd.rounded_rectangle(
+        bounds,
+        radius=width // 13,
+        fill=(3, 8, 20, 65),
+        outline=(*accent, 48),
+        width=max(1, width // 360),
+    )
+
+    panel = panel.filter(ImageFilter.GaussianBlur(1))
+    image = Image.alpha_composite(image, panel)
 
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    image.convert("RGB").save(output_path, quality=94, optimize=True)
+    image.convert("RGB").save(
+        output_path,
+        quality=95,
+        optimize=True,
+    )
 
-    # ASS colours use BGR ordering.
-    accent_ass = f"&H00{accent[2]:02X}{accent[1]:02X}{accent[0]:02X}"
+    # ASS uses BGR colour ordering.
+    accent_ass = (
+        f"&H00{accent[2]:02X}{accent[1]:02X}{accent[0]:02X}"
+    )
 
     return output_path, accent_ass, mood

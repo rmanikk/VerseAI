@@ -51,7 +51,7 @@ WrapStyle: 0
 ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Main,{font_name},{font_size},&H00FFFFFF,{accent_ass},&H90071920,&H70000000,1,0,1,3,2,5,76,76,{int(height * 0.16)},1
+Style: Main,{font_name},{font_size},&H00FFFFFF,{accent_ass},&HCC050B18,&H70030A18,1,0,1,4,3,5,64,64,{int(height * 0.16)},1
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
@@ -67,11 +67,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     if index + 1 < len(words)
                     else word["end_seconds"]
                 )
-                duration = max(
+                word_duration_cs = max(
                     1,
                     int(round((next_start - word["start_seconds"]) * 100)),
                 )
-                parts.append(f"{{\\k{duration}}}{_safe_ass(word['text'])} ")
+                parts.append(f"{{\\k{word_duration_cs}}}{_safe_ass(word['text'])} ")
 
             text = "".join(parts).strip()
             start = min(w["start_seconds"] for w in words)
@@ -99,7 +99,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         "-i", str(audio_path),
         "-t", f"{duration:.3f}",
         "-vf", f"ass={ass_path.name}",
+        "-af", f"atrim=duration={duration:.3f},asetpts=PTS-STARTPTS",
         "-map", "0:v:0", "-map", "1:a:0",
+        "-frames:v", str(int(round(duration * fps))),
+        "-t", f"{duration:.3f}",
         "-c:v", "libx264", "-preset", "ultrafast",
         "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "128k",
