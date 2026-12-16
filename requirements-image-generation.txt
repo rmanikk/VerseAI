@@ -1,0 +1,6 @@
+# Optional offline Diffusers provider. Install CPU-only PyTorch first on this laptop.
+torch>=2.2,<3
+diffusers>=0.30,<1
+transformers>=4.40,<5
+accelerate>=0.28,<2
+safetensors>=0.4,<1

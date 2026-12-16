@@ -25,6 +25,12 @@ def _service_token() -> str:
     return token
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    value=os.getenv(name)
+    if value is None: return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
 @dataclass(frozen=True)
 class Settings:
     service_token: str = _service_token()
@@ -39,11 +45,25 @@ class Settings:
     ffprobe: str = os.getenv("VERSEAI_FFPROBE", "ffprobe")
     transcription_model: str = os.getenv("VERSEAI_WHISPER_MODEL", "small")
     transcription_compute_type: str = os.getenv("VERSEAI_WHISPER_COMPUTE_TYPE", "int8")
+    whisper_beam_size: int = int(os.getenv("VERSEAI_WHISPER_BEAM_SIZE", "5"))
+    whisper_best_of: int = int(os.getenv("VERSEAI_WHISPER_BEST_OF", "3"))
+    whisper_temperature: float = float(os.getenv("VERSEAI_WHISPER_TEMPERATURE", "0"))
+    whisper_no_speech_threshold: float = float(os.getenv("VERSEAI_WHISPER_NO_SPEECH_THRESHOLD", "0.6"))
+    whisper_log_prob_threshold: float = float(os.getenv("VERSEAI_WHISPER_LOG_PROB_THRESHOLD", "-1"))
+    whisper_condition_on_previous_text: bool = _env_bool("VERSEAI_WHISPER_CONDITION_ON_PREVIOUS_TEXT", False)
     language: str = os.getenv("VERSEAI_DEFAULT_LANGUAGE", "")
+    synchronization_offset_ms: float = float(os.getenv("VERSEAI_SYNC_OFFSET_MS", "0"))
+    uncertain_word_threshold: float = float(os.getenv("VERSEAI_UNCERTAIN_WORD_THRESHOLD", "0.45"))
     video_width: int = int(os.getenv("VERSEAI_VIDEO_WIDTH", "720"))
     video_height: int = int(os.getenv("VERSEAI_VIDEO_HEIGHT", "1280"))
     video_fps: int = int(os.getenv("VERSEAI_VIDEO_FPS", "30"))
-    video_font: str = os.getenv("VERSEAI_VIDEO_FONT", "")
+    video_font: str = os.getenv("VERSEAI_VIDEO_FONT", "Inter")
+    background_provider: str = os.getenv("VERSEAI_BACKGROUND_PROVIDER", "procedural")
+    background_model_path: Path = _config_path("VERSEAI_BACKGROUND_MODEL_PATH", ROOT/"models"/"anime-background")
+    background_fallback: bool = _env_bool("VERSEAI_BACKGROUND_FALLBACK", True)
+    background_steps: int = int(os.getenv("VERSEAI_BACKGROUND_STEPS", "2"))
+    background_guidance_scale: float = float(os.getenv("VERSEAI_BACKGROUND_GUIDANCE_SCALE", "0"))
+    background_license_note: str = os.getenv("VERSEAI_BACKGROUND_LICENSE_NOTE", "")
     worker_poll_seconds: float = float(os.getenv("VERSEAI_WORKER_POLL_SECONDS", "1"))
 
 

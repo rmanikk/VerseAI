@@ -11,9 +11,17 @@
     "section_offset_seconds": {"type": "number", "minimum": 0},
     "duration_seconds": {"type": "number", "exclusiveMinimum": 0},
     "source_start_seconds": {"type": "number", "minimum": 0},
-    "alignment_status": {"enum": ["word_timestamps", "segment_timestamps_only"]},
+    "synchronization_offset_ms": {"type": "number"},
+    "alignment_method": {"type": ["string", "null"]},
+    "alignment_confidence": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+    "uncertain_word_count": {"type": "integer", "minimum": 0},
+    "alignment_status": {"enum": ["word_timestamps", "segment_timestamps_only", "aligned", "partial_alignment", "unmatched"]},
     "language": {"type": "object"},
     "supplied_lyrics_validation": {"type": "object"},
+    "original_transcription": {"type": "array", "items": {"$ref": "#/$defs/segment"}},
+    "mood": {"type": ["string", "null"]},
+    "background_provider": {"enum": ["procedural", "diffusers_local"]},
+    "visual_instructions": {"type": ["string", "null"]},
     "segments": {
       "type": "array",
       "items": {"$ref": "#/$defs/segment"}
@@ -25,11 +33,17 @@
       "required": ["text", "start_seconds", "end_seconds", "original_start_seconds", "original_end_seconds"],
       "properties": {
         "text": {"type": "string"},
-        "start_seconds": {"type": "number", "minimum": 0},
-        "end_seconds": {"type": "number", "minimum": 0},
-        "original_start_seconds": {"type": "number", "minimum": 0},
-        "original_end_seconds": {"type": "number", "minimum": 0},
-        "confidence": {"type": ["number", "null"]}
+        "original_text": {"type": ["string", "null"]},
+        "display_text": {"type": "string"},
+        "start_seconds": {"type": ["number", "null"], "minimum": 0},
+        "end_seconds": {"type": ["number", "null"], "minimum": 0},
+        "original_start_seconds": {"type": ["number", "null"], "minimum": 0},
+        "original_end_seconds": {"type": ["number", "null"], "minimum": 0},
+        "confidence": {"type": ["number", "null"]},
+        "alignment_confidence": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+        "uncertain": {"type": "boolean"},
+        "matched": {"type": "boolean"},
+        "timing_warning": {"type": ["string", "null"]}
       }
     },
     "word": {

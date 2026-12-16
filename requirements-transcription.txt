@@ -3,6 +3,3 @@ faster-whisper>=1.0,<2
 
 # faster-whisper 1.2.1 is incompatible with PyAV 19+
 av>=11,<19
-
-# Romanized Nepali/Hindi lyric display.
-indic-transliteration>=2.3,<3

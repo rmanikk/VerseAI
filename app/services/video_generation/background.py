@@ -2,7 +2,7 @@ from pathlib import Path
 import hashlib
 import random
 
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter, ImageStat
 
 
 PALETTES = {
@@ -29,7 +29,7 @@ KEYWORDS = {
 }
 
 
-def generate_background(karaoke, width, height, output_path):
+def _generate_procedural_background(karaoke, width, height, output_path):
     text = " ".join(
         str(segment.get("text", ""))
         for segment in karaoke.get("segments", [])
@@ -131,28 +131,6 @@ def generate_background(karaoke, width, height, output_path):
     vignette = vignette.filter(ImageFilter.GaussianBlur(width // 16))
     image = Image.alpha_composite(image, vignette)
 
-    # Subtle glass-like lyric-safe panel.
-    panel = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    pd = ImageDraw.Draw(panel)
-
-    bounds = (
-        int(width * 0.055),
-        int(height * 0.32),
-        int(width * 0.945),
-        int(height * 0.68),
-    )
-
-    pd.rounded_rectangle(
-        bounds,
-        radius=width // 13,
-        fill=(3, 8, 20, 65),
-        outline=(*accent, 48),
-        width=max(1, width // 360),
-    )
-
-    panel = panel.filter(ImageFilter.GaussianBlur(1))
-    image = Image.alpha_composite(image, panel)
-
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     image.convert("RGB").save(
@@ -167,3 +145,82 @@ def generate_background(karaoke, width, height, output_path):
     )
 
     return output_path, accent_ass, mood
+
+
+def _add_adaptive_lyric_panel(path, width, height, accent):
+    image = Image.open(path).convert("RGBA")
+    region = image.crop((int(width * .08), int(height * .48), int(width * .92), int(height * .82)))
+    statistics = ImageStat.Stat(region.convert("L"))
+    average_luma = statistics.mean[0]
+    texture = statistics.stddev[0]
+    opacity = 112 if average_luma > 130 else 102 if texture > 42 else 78
+
+    panel = Image.new("RGBA", image.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(panel)
+    bounds = (int(width * .045), int(height * .47), int(width * .955), int(height * .83))
+    draw.rounded_rectangle(
+        bounds,
+        radius=max(20, width // 14),
+        fill=(3, 7, 18, opacity),
+        outline=(*accent, 62 if average_luma > 110 or texture > 35 else 24),
+        width=max(1, width // 360),
+    )
+    panel = panel.filter(ImageFilter.GaussianBlur(max(1, width // 500)))
+    Image.alpha_composite(image, panel).convert("RGB").save(path, quality=95, optimize=True)
+    return {
+        "mean_luminance": round(average_luma, 1),
+        "background_texture": round(texture, 1),
+        "lyric_panel_opacity": opacity,
+        "readability_mode": "strong_panel" if opacity >= 102 else "soft_panel",
+    }
+
+
+def generate_background(karaoke, width, height, output_path, provider=None, visual_instructions=None):
+    from app.core.config import settings
+    from app.services.video_generation.prompt_builder import build_image_prompt
+
+    requested_provider = provider or settings.background_provider
+    context = build_image_prompt(karaoke, visual_instructions)
+    mood = context["mood"]
+    styled = dict(karaoke)
+    styled["mood"] = mood
+    output_path = Path(output_path)
+    fallback_reason = None
+
+    if requested_provider == "diffusers_local":
+        try:
+            if settings.max_concurrent_jobs != 1:
+                raise RuntimeError("Local diffusion is limited to one active job on this low-memory configuration.")
+            from app.services.video_generation.local_diffusion import generate_local_background
+            path = generate_local_background(
+                context["prompt"], context["negative_prompt"], output_path, width, height
+            )
+            provider_used = "diffusers_local"
+        except Exception as exc:
+            if not settings.background_fallback:
+                raise
+            fallback_reason = str(exc)[:500]
+            path, _, mood = _generate_procedural_background(styled, width, height, output_path)
+            provider_used = "procedural"
+    elif requested_provider == "procedural":
+        path, _, mood = _generate_procedural_background(styled, width, height, output_path)
+        provider_used = "procedural"
+    else:
+        raise ValueError("Unsupported background provider.")
+
+    accent = PALETTES.get(mood, PALETTES["default"])[2]
+    accent_ass = f"&H00{accent[2]:02X}{accent[1]:02X}{accent[0]:02X}"
+    readability = _add_adaptive_lyric_panel(path, width, height, accent)
+    metadata = {
+        "provider": provider_used,
+        "requested_provider": requested_provider,
+        "model": settings.background_model_path.name if provider_used == "diffusers_local" else None,
+        "model_license_note": settings.background_license_note if provider_used == "diffusers_local" else None,
+        "fallback_used": fallback_reason is not None,
+        "fallback_reason": fallback_reason,
+        "prompt_version": context["prompt_version"],
+        "prompt": context["prompt"] if provider_used == "diffusers_local" else None,
+        "mood": mood,
+        "readability": readability,
+    }
+    return Path(path), accent_ass, mood, metadata

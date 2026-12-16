@@ -11,6 +11,11 @@ class JobOptions(BaseModel):
     mood: str | None = Field(default=None, max_length=32)
     language: str | None = Field(default=None, max_length=32)
     lyrics: str | None = Field(default=None, max_length=20000)
+    romanized_lyrics: str | None = Field(default=None, max_length=20000)
+    transcription_model: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+    synchronization_offset_ms: float | None = Field(default=None, ge=-1000, le=1000)
+    visual_instructions: str | None = Field(default=None, max_length=500)
+    background_provider: Literal["procedural", "diffusers_local"] | None = None
     width: int = Field(default=720, ge=360, le=1080)
     height: int = Field(default=1280, ge=640, le=1920)
     fps: int = Field(default=30, ge=15, le=60)
@@ -52,11 +57,15 @@ class RevisionRequest(BaseModel):
     reason: Literal["unsuitable_section", "incorrect_lyrics", "incorrect_synchronization", "incorrect_timestamp", "video_rendering", "category_language", "general"]
     feedback: str = Field(default="", max_length=4000)
     corrected_lyrics: str | None = Field(default=None, max_length=20000)
+    corrected_romanized_lyrics: str | None = Field(default=None, max_length=20000)
     start_seconds: float | None = Field(default=None, ge=0)
     end_seconds: float | None = Field(default=None, gt=0)
     category: str | None = Field(default=None, max_length=80)
     mood: str | None = Field(default=None, max_length=32)
     language: str | None = Field(default=None, max_length=32)
+    synchronization_offset_ms: float | None = Field(default=None, ge=-1000, le=1000)
+    visual_instructions: str | None = Field(default=None, max_length=500)
+    background_provider: Literal["procedural", "diffusers_local"] | None = None
 
     @model_validator(mode="after")
     def validate_revision(self):
@@ -64,7 +73,7 @@ class RevisionRequest(BaseModel):
             raise ValueError("revision timestamps must be supplied together")
         if self.end_seconds is not None and self.end_seconds <= self.start_seconds:
             raise ValueError("end_seconds must be greater than start_seconds")
-        if self.reason == "incorrect_lyrics" and not (self.corrected_lyrics or self.feedback.strip()):
+        if self.reason == "incorrect_lyrics" and not (self.corrected_lyrics or self.corrected_romanized_lyrics or self.feedback.strip()):
             raise ValueError("lyric revisions require corrected_lyrics or feedback")
         if self.reason == "incorrect_timestamp" and self.start_seconds is None:
             raise ValueError("incorrect_timestamp revisions require a new start_seconds and end_seconds")

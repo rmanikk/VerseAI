@@ -128,12 +128,22 @@ class JobManager:
             data = dict(previous)
             data["revision"] = revision
             data["lyrics"] = revision.get("corrected_lyrics") or data.get("lyrics")
+            data["romanized_lyrics"] = revision.get("corrected_romanized_lyrics") or data.get("romanized_lyrics")
 
             if revision.get("category") is not None:
                 data["category"] = revision["category"]
 
             if revision.get("language") is not None:
                 data["language"] = revision["language"]
+
+            if revision.get("synchronization_offset_ms") is not None:
+                data["synchronization_offset_ms"] = revision["synchronization_offset_ms"]
+
+            if revision.get("visual_instructions") is not None:
+                data["visual_instructions"] = revision["visual_instructions"]
+
+            if revision.get("background_provider") is not None:
+                data["background_provider"] = revision["background_provider"]
 
             if revision.get("start_seconds") is not None:
                 data["start_seconds"] = revision["start_seconds"]

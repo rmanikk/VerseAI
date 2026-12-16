@@ -1,25 +1,205 @@
-def normalize_segments(segments, offset, limit):
-    normalized=[]
+"""Timestamp normalization and conservative reference-lyrics alignment."""
+
+import re
+import unicodedata
+
+from app.core.config import settings
+
+
+def _clip_time(value, limit):
+    return max(0.0, min(float(limit), float(value)))
+
+
+def normalize_segments(segments, offset, limit, calibration_ms=None):
+    """Normalize clip-relative ASR times and add the source offset exactly once."""
+    calibration = settings.synchronization_offset_ms if calibration_ms is None else float(calibration_ms)
+    delta = calibration / 1000.0
+    normalized = []
     for seg in segments:
-        words=[]
+        words = []
+        previous_start = -1.0
         for word in seg.get("words", []):
-            start=max(0.0,float(word["start_seconds"])); end=min(limit,float(word["end_seconds"]))
-            if end < start: continue
-            words.append({"text": word["text"], "start_seconds": round(start,3), "end_seconds": round(end,3), "original_start_seconds": round(offset+start,3), "original_end_seconds": round(offset+end,3), "confidence": word.get("confidence")})
-        start=max(0.0,float(seg["start_seconds"])); end=min(limit,float(seg["end_seconds"]))
-        normalized.append({"text": seg["text"], "start_seconds": round(start,3), "end_seconds": round(end,3), "original_start_seconds": round(offset+start,3), "original_end_seconds": round(offset+end,3), "confidence": seg.get("confidence"), "words": words})
-    return {"schema_version": "1.0", "timebase": "seconds", "section_offset_seconds": offset, "alignment_status": "word_timestamps" if any(s["words"] for s in normalized) else "segment_timestamps_only", "segments": normalized}
+            raw_start = float(word["start_seconds"]) + delta
+            raw_end = float(word["end_seconds"]) + delta
+            start, end = _clip_time(raw_start, limit), _clip_time(raw_end, limit)
+            if end <= start:
+                continue
+            confidence = word.get("confidence")
+            non_monotonic = start < previous_start
+            previous_start = start
+            words.append({
+                "text": str(word.get("text", "")),
+                "original_text": str(word.get("original_text", word.get("text", ""))),
+                "display_text": str(word.get("display_text", word.get("text", ""))),
+                "start_seconds": round(start, 3),
+                "end_seconds": round(end, 3),
+                "original_start_seconds": round(float(offset) + start, 3),
+                "original_end_seconds": round(float(offset) + end, 3),
+                "confidence": confidence,
+                "uncertain": bool(word.get("uncertain", confidence is not None and confidence < settings.uncertain_word_threshold)),
+                "matched": True,
+                "timing_warning": "non_monotonic" if non_monotonic else None,
+            })
+
+        seg_start = _clip_time(float(seg["start_seconds"]) + delta, limit)
+        seg_end = _clip_time(float(seg["end_seconds"]) + delta, limit)
+        if words:
+            seg_start = min(w["start_seconds"] for w in words)
+            seg_end = max(w["end_seconds"] for w in words)
+        if seg_end < seg_start:
+            continue
+        confidence_values = [w["confidence"] for w in words if w["confidence"] is not None]
+        normalized.append({
+            "text": str(seg.get("text", "")),
+            "original_text": str(seg.get("original_text", seg.get("text", ""))),
+            "display_text": str(seg.get("display_text", seg.get("text", ""))),
+            "start_seconds": round(seg_start, 3),
+            "end_seconds": round(seg_end, 3),
+            "original_start_seconds": round(float(offset) + seg_start, 3),
+            "original_end_seconds": round(float(offset) + seg_end, 3),
+            "confidence": seg.get("confidence"),
+            "alignment_confidence": round(sum(confidence_values) / len(confidence_values), 4) if confidence_values else None,
+            "words": words,
+        })
+
+    return {
+        "schema_version": "1.0",
+        "timebase": "seconds",
+        "section_offset_seconds": float(offset),
+        "synchronization_offset_ms": calibration,
+        "alignment_status": "word_timestamps" if any(s["words"] for s in normalized) else "segment_timestamps_only",
+        "segments": normalized,
+    }
+
+
+def _token_key(text):
+    value = unicodedata.normalize("NFC", str(text)).casefold()
+    return "".join(ch for ch in value if not unicodedata.category(ch).startswith("P"))
+
+
+def _tokenize(text):
+    return re.findall(r"\S+", str(text).strip())
+
+
+def _monotonic_matches(reference, recognized, language):
+    """Minimum-edit sequence alignment; only exact normalized token matches get times."""
+    from app.services.lyrics.romanizer import romanize_text
+
+    target = [_token_key(romanize_text(word, language)) for word in reference]
+    heard = [_token_key(word.get("display_text", word.get("text", ""))) for word in recognized]
+    n, m = len(target), len(heard)
+    if n > 3000 or m > 3000 or n * m > 2_000_000:
+        raise ValueError("Lyrics are too long for safe local alignment; split them into shorter lines.")
+    # Levenshtein matrix with deterministic tie breaking. Substitutions are not accepted as matches.
+    dp = [[0] * (m + 1) for _ in range(n + 1)]
+    for i in range(1, n + 1): dp[i][0] = i
+    for j in range(1, m + 1): dp[0][j] = j
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            substitution = 0 if target[i - 1] and target[i - 1] == heard[j - 1] else 2
+            dp[i][j] = min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + substitution)
+    mapping = {}
+    i, j = n, m
+    while i or j:
+        if i and j and target[i - 1] and target[i - 1] == heard[j - 1] and dp[i][j] == dp[i - 1][j - 1]:
+            mapping[i - 1] = j - 1
+            i -= 1; j -= 1
+        elif i and dp[i][j] == dp[i - 1][j] + 1:
+            i -= 1
+        elif j and dp[i][j] == dp[i][j - 1] + 1:
+            j -= 1
+        else:
+            i -= 1; j -= 1
+    return mapping
+
+
+def align_reference_lyrics(recognized_segments, reference_text, language, display_text=None):
+    """Map supplied lyric tokens to recognized word times, leaving misses untimed."""
+    from app.services.lyrics.romanizer import romanize_text
+
+    original_lines = str(reference_text).splitlines() or [str(reference_text)]
+    original_lines = [line for line in original_lines if line.strip()]
+    if not original_lines:
+        return recognized_segments, {"status": "empty_reference", "matched_ratio": 0.0}
+    if display_text:
+        display_lines = [line for line in str(display_text).splitlines() if line.strip()]
+        if len(display_lines) != len(original_lines):
+            display_lines = [romanize_text(line, language) for line in original_lines]
+    else:
+        display_lines = [romanize_text(line, language) for line in original_lines]
+
+    reference_words = [word for line in original_lines for word in _tokenize(line)]
+    display_words = [word for line in display_lines for word in _tokenize(line)]
+    if len(display_words) != len(reference_words):
+        display_words = [romanize_text(word, language) for word in reference_words]
+    recognized_words = [word for seg in recognized_segments for word in seg.get("words", [])]
+    mapping = _monotonic_matches(reference_words, recognized_words, language)
+    matched = len(mapping)
+    ratio = matched / max(1, len(reference_words))
+
+    output = []
+    global_index = 0
+    for line, display_line in zip(original_lines, display_lines):
+        tokens = _tokenize(line)
+        shown_tokens = _tokenize(display_line)
+        line_words = []
+        for token, shown in zip(tokens, shown_tokens):
+            recognized_index = mapping.get(global_index)
+            if recognized_index is None:
+                line_words.append({
+                    "text": token, "original_text": None, "display_text": shown,
+                    "start_seconds": None, "end_seconds": None,
+                    "original_start_seconds": None, "original_end_seconds": None,
+                    "confidence": None, "alignment_confidence": 0.0,
+                    "uncertain": True, "matched": False,
+                })
+            else:
+                source = recognized_words[recognized_index]
+                line_words.append({
+                    "text": token,
+                    "original_text": source.get("original_text", source.get("text")),
+                    "display_text": shown,
+                    "start_seconds": source.get("start_seconds"),
+                    "end_seconds": source.get("end_seconds"),
+                    "original_start_seconds": source.get("original_start_seconds"),
+                    "original_end_seconds": source.get("original_end_seconds"),
+                    "confidence": source.get("confidence"),
+                    "alignment_confidence": source.get("confidence"),
+                    "uncertain": source.get("uncertain", False),
+                    "matched": True,
+                })
+            global_index += 1
+        timed = [w for w in line_words if w["matched"] and w["start_seconds"] is not None]
+        start = min((w["start_seconds"] for w in timed), default=None)
+        end = max((w["end_seconds"] for w in timed), default=None)
+        output.append({
+            "text": line,
+            "original_text": line,
+            "display_text": display_line,
+            "start_seconds": start,
+            "end_seconds": end,
+            "original_start_seconds": min((w["original_start_seconds"] for w in timed), default=None),
+            "original_end_seconds": max((w["original_end_seconds"] for w in timed), default=None),
+            "confidence": None,
+            "alignment_confidence": round(len(timed) / max(1, len(line_words)) * sum((w.get("confidence") or 0.0) for w in timed) / max(1, len(timed)), 4) if timed else 0.0,
+            "words": line_words,
+        })
+
+    confidence_values = [w.get("confidence") for w in recognized_words if w.get("confidence") is not None]
+    return output, {
+        "status": "aligned" if ratio == 1.0 else "partial_alignment" if ratio > 0 else "unmatched",
+        "matched_ratio": round(ratio, 4),
+        "alignment_confidence": round(ratio * (sum(confidence_values) / len(confidence_values) if confidence_values else 0.0), 4),
+        "matched_words": matched,
+        "reference_words": len(reference_words),
+        "unmatched_reference_words": [word for index, word in enumerate(reference_words) if index not in mapping],
+        "timings_source": "exact_monotonic_matches_to_asr_word_timestamps",
+    }
 
 
 def apply_supplied_lyrics(segments, supplied):
-    """Never invent timings for supplied text: retain ASR timings only when normalized words match."""
-    import re, unicodedata
-    words=re.findall(r"\S+", unicodedata.normalize("NFC", supplied).strip())
-    aligned=[w for s in segments for w in s.get("words", [])]
-    def norm(s): return re.sub(r"[^\w]", "", unicodedata.normalize("NFC",s)).casefold()
-    recognized=[norm(w["text"]) for w in aligned]
-    target=[norm(w) for w in words]
-    if not target: return segments, {"status":"empty_supplied_lyrics", "matched_ratio":0.0, "supplied_text":supplied}
-    # Conservative monotonic exact token matching; preserve recognition timings, mark mismatches clearly.
-    ratio=sum(1 for a,b in zip(recognized,target) if a==b)/max(len(target),len(recognized),1)
-    return segments, {"status":"validated_match" if ratio >= 0.8 else "lyrics_mismatch", "matched_ratio":round(ratio,3), "supplied_text_preserved":True, "supplied_text":supplied, "timings_source":"audio_transcription"}
+    """Backward-compatible validation helper; no input timestamps are fabricated."""
+    _, result = align_reference_lyrics(segments, supplied, "und")
+    if result["status"] == "unmatched":
+        result["status"] = "lyrics_mismatch"
+    return segments, result

@@ -1,0 +1,65 @@
+{
+  "schema_version": "1.0",
+  "timebase": "seconds",
+  "section_offset_seconds": 42.5,
+  "source_start_seconds": 42.5,
+  "duration_seconds": 30,
+  "synchronization_offset_ms": 0,
+  "alignment_status": "word_timestamps",
+  "alignment_method": "faster-whisper-word-timestamps",
+  "alignment_confidence": 0.84,
+  "uncertain_word_count": 0,
+  "language": {
+    "requested": null,
+    "detected": "ne",
+    "category": "Nepali",
+    "category_language_mapping": "not_inferred"
+  },
+  "supplied_lyrics_validation": {
+    "status": "transcribed_from_audio",
+    "timings_source": "faster_whisper_word_timestamps"
+  },
+  "original_transcription": [
+    {
+      "text": "म तिमीलाई माया गर्छु",
+      "original_text": "म तिमीलाई माया गर्छु",
+      "display_text": "ma timilai maya garxu",
+      "start_seconds": 0.35,
+      "end_seconds": 2.4,
+      "original_start_seconds": 42.85,
+      "original_end_seconds": 44.9,
+      "confidence": null,
+      "alignment_confidence": 0.84,
+      "words": []
+    }
+  ],
+  "segments": [
+    {
+      "text": "म तिमीलाई माया गर्छु",
+      "original_text": "म तिमीलाई माया गर्छु",
+      "display_text": "ma timilai maya garxu",
+      "start_seconds": 0.35,
+      "end_seconds": 2.4,
+      "original_start_seconds": 42.85,
+      "original_end_seconds": 44.9,
+      "confidence": null,
+      "alignment_confidence": 0.84,
+      "words": [
+        {
+          "text": "तिमीलाई",
+          "original_text": "तिमीलाई",
+          "display_text": "timilai",
+          "start_seconds": 0.8,
+          "end_seconds": 1.4,
+          "original_start_seconds": 43.3,
+          "original_end_seconds": 43.9,
+          "confidence": 0.84,
+          "alignment_confidence": 0.84,
+          "uncertain": false,
+          "matched": true,
+          "timing_warning": null
+        }
+      ]
+    }
+  ]
+}

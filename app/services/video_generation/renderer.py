@@ -36,12 +36,21 @@ def render(audio_path, karaoke, out_path, width, height, fps, font="", backgroun
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     ass_path = out_path.with_suffix(".ass")
-    font_name = font.strip() or "Fira Sans"
-    font_size = max(32, min(48, int(width * 0.060)))
+    font_name = (font.strip() or "Inter").replace(",", " ").replace("\n", " ")
+    font_size = max(32, min(54, int(width * 0.068)))
 
-    bg_path, accent_ass, selected_mood = generate_background(
-        karaoke, width, height, out_path.with_suffix(".background.jpg")
+    bg_path, accent_ass, selected_mood, background_metadata = generate_background(
+        karaoke,
+        width,
+        height,
+        out_path.with_suffix(".background.jpg"),
+        provider=karaoke.get("background_provider"),
+        visual_instructions=karaoke.get("visual_instructions"),
     )
+
+    readability = background_metadata.get("readability", {}).get("readability_mode", "soft_panel")
+    outline_colour = "&HCC020713" if readability == "strong_panel" else "&HAF050B18"
+    back_colour = "&H90030A18" if readability == "strong_panel" else "&HCC030A18"
 
     header = f"""[Script Info]
 ScriptType: v4.00+
@@ -51,7 +60,7 @@ WrapStyle: 0
 ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Main,{font_name},{font_size},&H00FFFFFF,{accent_ass},&HCC050B18,&H70030A18,1,0,1,4,3,5,64,64,{int(height * 0.16)},1
+Style: Main,{font_name},{font_size},&H00FFFFFF,{accent_ass},{outline_colour},{back_colour},1,0,1,4,3,2,{int(width * .075)},{int(width * .075)},{int(height * 0.23)},1
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
@@ -59,7 +68,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     rows = []
     for seg in karaoke["segments"]:
         words = seg.get("words", [])
-        if words:
+        timed_words = [
+            word for word in words
+            if word.get("start_seconds") is not None and word.get("end_seconds") is not None
+        ]
+        full_word_alignment = bool(words) and len(timed_words) == len(words)
+        display_line = str(seg.get("display_text", seg.get("text", "")))
+        if full_word_alignment:
             parts = []
             for index, word in enumerate(words):
                 next_start = (
@@ -71,17 +86,24 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     1,
                     int(round((next_start - word["start_seconds"]) * 100)),
                 )
-                parts.append(f"{{\\k{word_duration_cs}}}{_safe_ass(word['text'])} ")
+                parts.append(f"{{\\k{word_duration_cs}}}{_safe_ass(word.get('display_text', word['text']))} ")
 
             text = "".join(parts).strip()
             start = min(w["start_seconds"] for w in words)
             end = max(w["end_seconds"] for w in words)
+        elif timed_words:
+            # Partial reference alignments render as a line, never as guessed word timings.
+            text = _safe_ass(display_line)
+            start = min(w["start_seconds"] for w in timed_words)
+            end = max(w["end_seconds"] for w in timed_words)
         else:
-            text = _safe_ass(seg["text"])
-            start = seg["start_seconds"]
-            end = seg["end_seconds"]
+            text = _safe_ass(display_line)
+            start = seg.get("start_seconds")
+            end = seg.get("end_seconds")
 
-        if end > start and text:
+        if start is not None and end is not None and end > start and text:
+            scaled = min(font_size, max(24, int(font_size * min(1.0, 32 / max(32, len(display_line))))))
+            text = f"{{\\fs{scaled}\\fad(60,90)}}{text}"
             rows.append(
                 f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Main,,0,0,0,,{text}"
             )
@@ -95,11 +117,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     cmd = [
         settings.ffmpeg, "-y", "-v", "error",
         "-loop", "1", "-framerate", str(fps), "-i", bg_path.name,
-        "-ss", f"{karaoke['source_start_seconds']:.3f}",
         "-i", str(audio_path),
         "-t", f"{duration:.3f}",
         "-vf", f"ass={ass_path.name}",
-        "-af", f"atrim=duration={duration:.3f},asetpts=PTS-STARTPTS",
+        "-af", "asetpts=PTS-STARTPTS",
         "-map", "0:v:0", "-map", "1:a:0",
         "-frames:v", str(int(round(duration * fps))),
         "-t", f"{duration:.3f}",
@@ -131,7 +152,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         "height": height,
         "duration_seconds": karaoke["duration_seconds"],
         "codec": "h264/aac",
-        "background_template": "song_responsive_local_artwork",
+        "background_template": "ai_anime_artwork" if background_metadata["provider"] == "diffusers_local" else "adaptive_procedural_artwork",
         "background_mood": selected_mood,
         "background_image": bg_path.name,
+        "background_generation": background_metadata,
+        "typography": {"font": font_name, "base_size": font_size, "readability_mode": readability, "safe_margins": "7.5_percent_sides_23_percent_bottom"},
+        "synchronization_offset_ms": karaoke.get("synchronization_offset_ms", 0),
     }

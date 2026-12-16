@@ -1,33 +1,24 @@
-# VerseAI ↔ VerseServer integration contract
+# VerseAI–VerseServer integration contract
 
-**Contract revision:** 1.0 (VerseAI proposal; VerseServer source was not available in the inspected workspace.)
+**Contract revision:** 1.1. VerseServer source was not available in this workspace; this is the VerseAI transport contract only. It does not define VerseServer database fields, status values, category meanings, or routes.
 
-VerseAI does not know VerseServer database table names, status values, category IDs, or route conventions. The fields below are API transport fields, not proposed VerseServer columns. VerseServer should map its actual production request / flow identifiers to `request_id` and preserve its actual category value as `category`. Category is metadata only; VerseAI never infers a transcription language from it.
+## Ownership and transport
 
-## Authentication and transport
+VerseServer remains authoritative for production records, admin review, source audio authorization, permanent media storage, approvals, and publishing. VerseAI processes uploaded audio and returns temporary outputs. It has no database or B2 integration. VerseServer must map its actual identifiers to `request_id` and preserve its actual category as opaque metadata. A category is not treated as a language.
 
-All `/v1` routes require `Authorization: Bearer <VERSEAI_SERVICE_TOKEN>`. Use HTTPS between deployed services and keep the shared token in a secret manager. Health at `/health` is unauthenticated and returns no sensitive configuration. JSON errors use FastAPI's `detail` object with `code` and `message`. Uploads are multipart form data. VerseAI accepts no callback or remote URL fields. VerseServer authorizes and reads the audio, then uploads the bytes itself.
+All `/v1` routes require `Authorization: Bearer <VERSEAI_SERVICE_TOKEN>`. Use HTTPS and store the shared secret outside source code. `/health` is unauthenticated and returns only liveness. Uploads are multipart; arbitrary callback and remote media URLs are rejected/not accepted. VerseServer should read authorized source audio itself and upload bytes, which avoids SSRF and delegated remote access.
 
-## Submit work
+## Submit a job
 
-`POST /v1/jobs` returns `202 Accepted`.
+`POST /v1/jobs` returns `202 Accepted`. Include `Idempotency-Key` with a stable unique key for each logical submission. Multipart fields:
 
-Headers:
+| Field | Required | Description |
+|---|---:|---|
+| `request_id` | yes | Opaque VerseServer flow/request identifier, kept as a string. |
+| `audio` | yes | Authorized audio file bytes. File type is checked; size/duration limits are configured by VerseAI. |
+| `options` | no | JSON encoded options object. |
 
-```http
-Authorization: Bearer <secret>
-Idempotency-Key: <stable unique submission key>
-```
-
-Multipart fields:
-
-| Field | Required | Meaning |
-|---|---|---|
-| `request_id` | yes | VerseServer's opaque production request/flow identifier; kept as a string. |
-| `options` | no | JSON serialized `JobOptions` object below. |
-| `audio` | yes | Authorized audio bytes; accepted extension: wav, mp3, m4a, aac, flac, ogg, opus, mp4, webm; content signature checked before staging. |
-
-`JobOptions`:
+Options example:
 
 ```json
 {
@@ -37,14 +28,17 @@ Multipart fields:
   "category": "Global",
   "language": null,
   "lyrics": null,
+  "romanized_lyrics": null,
   "width": 720,
   "height": 1280,
   "fps": 30,
-  "background": "dark_gradient"
+  "synchronization_offset_ms": 0,
+  "background_provider": "procedural",
+  "visual_instructions": "dreamy mountain sunset"
 }
 ```
 
-`start_seconds` and `end_seconds` must both be null or both be supplied. Explicit ranges are checked against probed duration and target duration. Without a range, up to five candidate windows are returned; selection uses the documented energy heuristic. `language` should be a Whisper language code, not a VerseServer category. Leave it null for model detection. The category value is passed through unchanged.
+Both timestamps must be null or supplied. Supplied ranges are duration-validated and honored. If absent, the service ranks distinct transcript-continuous candidates using vocal coverage proxy, duration and loudness. The score is heuristic metadata, not an objective quality claim. `language` accepts an explicit Whisper language code; null uses detection. `lyrics` can hold source-script reference lyrics. `romanized_lyrics` can hold an explicit display correction. The service validates supplied wording against recognized word tokens and keeps unmatched tokens untimed.
 
 Accepted response:
 
@@ -58,7 +52,19 @@ Accepted response:
 }
 ```
 
-PowerShell example using the Windows `curl.exe` binary (replace the request identifier and audio path):
+Same idempotency key replays the existing job; use a new key for a revision. VerseAI persists job metadata in local SQLite, but a single instance/data directory is required. For horizontal scaling, replace local queue/state with shared infrastructure.
+
+## Lifecycle and retrieval
+
+- `GET /v1/jobs/{job_id}` returns status (`QUEUED`, `PROCESSING`, `COMPLETED`, `FAILED`, `CANCELLED`), stage, progress and timestamps; failures carry a stable code/message.
+- `DELETE /v1/jobs/{job_id}` cancels queued work. Unsafe active cancellation returns `409`.
+- `GET /v1/jobs/{job_id}/result` returns result JSON after completion.
+- `GET /v1/jobs/{job_id}/video` streams `video/mp4`.
+- `POST /v1/jobs/{job_id}/acknowledge` removes temporary artifacts after VerseServer confirms durable storage. Metadata remains for traceability.
+- `GET /v1/jobs/{job_id}/attempts` lists revision lineage.
+- `POST /v1/jobs/{job_id}/revisions` creates a new attempt; it does not approve or publish.
+
+Example PowerShell upload/poll/download:
 
 ```powershell
 $token = $env:VERSEAI_SERVICE_TOKEN
@@ -67,113 +73,75 @@ $accepted = curl.exe -sS -X POST http://127.0.0.1:8000/v1/jobs `
   -H "Idempotency-Key: verse-request-123" `
   -F "request_id=verse-request-123" `
   -F 'options={"target_duration_seconds":30,"start_seconds":null,"end_seconds":null,"category":"Global","language":"en"}' `
-  -F "audio=@C:\\Audio\\approved-song.mp3;type=audio/mpeg" | ConvertFrom-Json
+  -F "audio=@C:\Audio\approved-song.mp3;type=audio/mpeg" | ConvertFrom-Json
 
 $jobId = $accepted.job_id
-curl.exe -sS "http://127.0.0.1:8000$($accepted.status_url)" -H "Authorization: Bearer $token" | ConvertFrom-Json
+curl.exe -sS "http://127.0.0.1:8000/v1/jobs/$jobId" -H "Authorization: Bearer $token"
 curl.exe -sS "http://127.0.0.1:8000/v1/jobs/$jobId/result" -H "Authorization: Bearer $token" | Set-Content -Encoding utf8 result.json
 curl.exe -sS "http://127.0.0.1:8000/v1/jobs/$jobId/video" -H "Authorization: Bearer $token" -o .\verseai-reel.mp4
 ```
 
-Only fetch the result and video once status is `COMPLETED`. After VerseServer confirms it has durably stored both, call `POST /v1/jobs/{job_id}/acknowledge` with the same authorization header.
-
-Requests with the same idempotency key return the existing job. VerseServer must use one key per logical submission and a new key per revision. Keep keys unique within the VerseAI installation.
-
-## Poll, cancel, and retrieve
-
-- `GET /v1/jobs/{job_id}` returns `QUEUED`, `PROCESSING`, `COMPLETED`, `FAILED`, or `CANCELLED`, the current `stage`, integer progress, timestamps, and structured `error` on failure.
-- `DELETE /v1/jobs/{job_id}` cancels queued work only; active processing returns `409 CANCELLATION_UNSAFE`.
-- `GET /v1/jobs/{job_id}/result` returns completed result JSON; before completion it returns `409 RESULT_NOT_READY`.
-- `GET /v1/jobs/{job_id}/video` streams `video/mp4`.
-- `POST /v1/jobs/{job_id}/acknowledge` is called after VerseServer has durably saved the response JSON and video. It deletes VerseAI temporary audio and render artifacts but preserves SQLite job metadata. If no acknowledgement is sent, artifact cleanup occurs after configured retention.
-- `GET /v1/jobs/{job_id}/attempts` reports the root job and its revision descendants.
-
-Suggested result shape:
-
-```json
-{
-  "schema_version": "1.0",
-  "job_id": "uuid",
-  "request_id": "opaque-server-id",
-  "attempt": 1,
-  "selected_section": {
-    "start_seconds": 42.5,
-    "end_seconds": 72.5,
-    "duration_seconds": 30,
-    "score": 0.62,
-    "metadata": {
-      "method": "energy_window_heuristic",
-      "vocal_presence_assessed": false,
-      "musical_structure_assessed": false
-    }
-  },
-  "alternatives": [],
-  "audio_analysis": {"duration_seconds": 180.0, "sample_rate": 44100, "channels": 2, "codec": "mp3"},
-  "transcription": {"detected_language": "en", "language_probability": 0.91, "engine": "faster-whisper", "model": "small"},
-  "lyrics": {
-    "schema_version": "1.0",
-    "timebase": "seconds",
-    "section_offset_seconds": 42.5,
-    "alignment_status": "word_timestamps",
-    "segments": [{
-      "text": "hello there",
-      "start_seconds": 0.35,
-      "end_seconds": 1.2,
-      "original_start_seconds": 42.85,
-      "original_end_seconds": 43.7,
-      "confidence": -0.2,
-      "words": [{
-        "text": "hello",
-        "start_seconds": 0.35,
-        "end_seconds": 0.72,
-        "original_start_seconds": 42.85,
-        "original_end_seconds": 43.22,
-        "confidence": 0.8
-      }]
-    }]
-  },
-  "video": {
-    "filename": "lyric_reel.mp4",
-    "content_type": "video/mp4",
-    "download_url": "/v1/jobs/uuid/video",
-    "width": 720,
-    "height": 1280,
-    "duration_seconds": 30.0,
-    "codec": "h264/aac"
-  },
-  "warnings": []
-}
-```
-
-Timestamps in `lyrics.segments` and `lyrics.segments[].words` are relative to the selected audio. `original_*_seconds` are positions in the source song. The renderer consumes the same relative word timestamps. Word-level `confidence` comes from the recognizer when available; segment confidence is the engine's average log probability and is not on the same scale. No language transliteration is performed. The response echoes category, requested language, and detected language separately under `lyrics.language`.
-
-The machine-readable timing definition is [`karaoke-schema.json`](karaoke-schema.json), using JSON Schema draft 2020-12 and `schema_version: "1.0"`.
-
-The machine-readable timing definition is [`karaoke-schema.json`](karaoke-schema.json), using JSON Schema draft 2020-12 and `schema_version: "1.0"`.
+Only fetch outputs once completed. Acknowledge only after both result data and video are durably stored by VerseServer.
 
 ## Revisions
 
-`POST /v1/jobs/{job_id}/revisions` accepts JSON and returns `202` with a new job ID:
+`POST /v1/jobs/{id}/revisions` accepts JSON with a new `revision_idempotency_key` and one of: `unsuitable_section`, `incorrect_lyrics`, `incorrect_synchronization`, `incorrect_timestamp`, `video_rendering`, `category_language`, `general`.
 
 ```json
 {
   "revision_idempotency_key": "server-review-2",
   "reason": "incorrect_lyrics",
   "feedback": "Use the corrected lyric text.",
-  "corrected_lyrics": "Correct words here",
+  "corrected_lyrics": "तुमसे मुझे प्यार है",
+  "corrected_romanized_lyrics": "tumse mujhe pyaar hai",
   "start_seconds": null,
-  "end_seconds": null
+  "end_seconds": null,
+  "synchronization_offset_ms": null,
+  "visual_instructions": null
 }
 ```
 
-Allowed reasons: `unsuitable_section`, `incorrect_lyrics`, `incorrect_synchronization`, `incorrect_timestamp`, `video_rendering`, `category_language`, `general`. Corrected lyrics are treated as alignment material and checked against audio transcription. Until a dedicated phoneme/forced-alignment model is installed, the implementation does not fabricate timings for a mismatched transcript: it reports the match ratio and retains recognizer timings. For `unsuitable_section`, VerseAI reruns candidate selection. For supplied revision timestamps, those values become the section source of truth. Every revision is a new job linked to its parent; no revision approves or publishes anything.
+Unsuitable-section revisions exclude the prior selection center and rank alternatives. Lyric corrections are aligned to recognized audio; missing matches are not assigned times. Synchronization revisions can request reprocessing and calibration. Replacement timestamps on timestamp revisions are authoritative. Visual instructions are passed to the background prompt builder, never to lyric generation. Each new job retains lineage and prior output until retention/acknowledgement rules remove artifacts. Admin review remains entirely in VerseServer.
 
-Optional revision fields `category` and `language` let VerseServer supply explicit corrected metadata. VerseAI preserves category as metadata and does not infer language from it. An `incorrect_timestamp` revision must include both replacement timestamps.
+## Result and shared karaoke timing
 
-## Status and errors
+Result envelope is `schema_version: "1.1"`. The `lyrics` object uses the compatible `schema_version: "1.0"` JSON schema in [`karaoke-schema.json`](karaoke-schema.json). Example result excerpt:
 
-Stages include `audio_validation`, `audio_analysis`, `section_selection`, `transcription`, `lyrics_alignment`, `video_rendering`, `output_validation`, `completed`, `failed`, and `interrupted`. Typical HTTP errors: `401` auth failure; `413` upload too large; `415` unsupported or invalid media; `422` invalid options/revision; `404` unknown job; `409` result not ready, unsafe cancellation, or disallowed revision; `503` missing auth configuration. Processing failures are reported in job status with stable codes such as `FFMPEG_UNAVAILABLE`, `MODEL_UNAVAILABLE`, and `PROCESSING_FAILED`.
+```json
+{
+  "schema_version": "1.1",
+  "request_id": "opaque-server-id",
+  "selected_section": {"start_seconds": 42.5, "end_seconds": 72.5, "score": 0.68, "metadata": {"method": "admin_timestamp", "timestamps_honored": true}},
+  "lyrics": {
+    "schema_version": "1.0",
+    "timebase": "seconds",
+    "section_offset_seconds": 42.5,
+    "source_start_seconds": 42.5,
+    "duration_seconds": 30,
+    "synchronization_offset_ms": 0,
+    "alignment_status": "word_timestamps",
+    "language": {"requested": null, "detected": "ne", "category": "Nepali", "category_language_mapping": "not_inferred"},
+    "segments": [{
+      "text": "म तिमीलाई माया गर्छु",
+      "original_text": "म तिमीलाई माया गर्छु",
+      "display_text": "ma timilai maya garxu",
+      "start_seconds": 0.35,
+      "end_seconds": 2.4,
+      "original_start_seconds": 42.85,
+      "original_end_seconds": 44.9,
+      "words": [{"text": "तिमीलाई", "original_text": "तिमीलाई", "display_text": "timilai", "start_seconds": 0.8, "end_seconds": 1.4, "original_start_seconds": 43.3, "original_end_seconds": 43.9, "confidence": 0.83, "uncertain": false, "matched": true}]
+    }]
+  },
+  "video": {"filename": "lyric_reel.mp4", "content_type": "video/mp4", "width": 720, "height": 1280, "duration_seconds": 30, "codec": "h264/aac"},
+  "background_generation": {"provider": "procedural", "fallback_used": false},
+  "warnings": []
+}
+```
 
-## VerseServer details to confirm before production
+The renderer and karaoke JSON use the same section-relative word timestamps. `original_*_seconds` add the source section offset exactly once. `display_text` is Romanized; `text` and `original_text` preserve recognized/source script. `confidence` is recognizer confidence where available. `alignment_confidence`, `uncertain`, and null timings expose uncertainty. No forced aligner is claimed: Whisper word timestamps can be weak on singing, and supplied lyric alignment currently grants times only to exact monotonic matches.
 
-The VerseServer source/ZIP was not present in the inspected workspace. Before connecting, confirm and map: the canonical production request/flow identifier; where approved source audio is read from; actual category representation and exact values; available language and trusted-lyric fields; how a request enters/exits its actual “In Production” state; preview/review data expectations; how rejected work is re-queued and revision feedback is stored; accepted video/lyric persistence fields; polling interval and timeout; expected audio formats/maximum size; and when VerseServer can acknowledge that results are durably stored. Do not map category names to languages without that source and product decision.
+## Errors and production mapping checklist
+
+HTTP errors include `401` auth, `413` size, `415` invalid media, `422` malformed request, `404` missing job, `409` conflict/not ready/unsafe cancellation, and `503` missing service configuration. Processing errors are returned in the job record (for example `FFMPEG_UNAVAILABLE`, `MODEL_UNAVAILABLE`, `PROCESSING_FAILED`).
+
+The VerseServer source/ZIP was not present in this workspace. Before live integration, confirm its actual request/flow identifier, category values and meanings, source-audio retrieval, trusted-lyrics fields, “in production” transition, preview page contract, rejection/requeue route, permanent video and lyric fields, polling/retry/timeouts, upload limits and artifact acknowledgement point. Do not infer these details from this proposed contract.
