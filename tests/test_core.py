@@ -103,6 +103,47 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(partial_meta["status"],"partial_alignment")
         self.assertIsNone(partial[0]["words"][2]["start_seconds"])
 
+    def test_alignment_allows_only_conservative_high_confidence_near_matches(self):
+        recognized = [{
+            "text": "timilaii na",
+            "start_seconds": 0.0,
+            "end_seconds": 1.0,
+            "words": [
+                {"text": "timilaii", "display_text": "timilaii", "start_seconds": 0.1,
+                 "end_seconds": 0.5, "confidence": 0.9},
+                {"text": "na", "display_text": "na", "start_seconds": 0.6,
+                 "end_seconds": 0.9, "confidence": 0.9},
+            ],
+        }]
+
+        aligned, meta = align_reference_lyrics(
+            recognized, "timilai ma", "ne"
+        )
+
+        self.assertEqual(meta["approximate_matches"], 1)
+        self.assertTrue(aligned[0]["words"][0]["matched"])
+        self.assertTrue(aligned[0]["words"][0]["approximate_match"])
+        self.assertTrue(aligned[0]["words"][0]["uncertain"])
+        self.assertIsNotNone(aligned[0]["words"][0]["start_seconds"])
+        self.assertFalse(aligned[0]["words"][1]["matched"])
+        self.assertIsNone(aligned[0]["words"][1]["start_seconds"])
+
+        low_confidence = [{
+            "text": "timilaii",
+            "start_seconds": 0.0,
+            "end_seconds": 0.5,
+            "words": [{
+                "text": "timilaii", "display_text": "timilaii",
+                "start_seconds": 0.1, "end_seconds": 0.5, "confidence": 0.5,
+            }],
+        }]
+        rejected, rejected_meta = align_reference_lyrics(
+            low_confidence, "timilai", "ne"
+        )
+        self.assertEqual(rejected_meta["approximate_matches"], 0)
+        self.assertFalse(rejected[0]["words"][0]["matched"])
+        self.assertIsNone(rejected[0]["words"][0]["start_seconds"])
+
     def test_transcriber_uses_music_friendly_config_and_user_lyrics_prompt(self):
         word=SimpleNamespace(word="hello",start=0.1,end=.5,probability=.9)
         segment=SimpleNamespace(text="hello",start=.1,end=.5,avg_logprob=-.2,words=[word])

@@ -10,7 +10,8 @@ from app.services.audio_analysis.analyzer import probe, loudness_windows
 from app.services.lyrics.romanizer import romanize_segments
 from app.services.lyrics.transcriber import transcribe
 from app.services.song_selection.selector import select_section
-from app.services.synchronization.aligner import normalize_segments, align_reference_lyrics
+from app.services.synchronization.aligner import normalize_segments
+from app.services.synchronization.ctc_aligner import align_audio_reference
 from app.services.video_generation.renderer import render
 
 
@@ -54,7 +55,7 @@ def process_job(payload, progress):
 
     explicit = payload.get("start_seconds") is not None
     target_duration = min(60.0, float(payload.get("target_duration_seconds", 60.0)))
-    lyrics_prompt = payload.get("lyrics") if payload.get("lyrics") else None
+    lyrics_prompt = payload.get("romanized_lyrics") or payload.get("lyrics") or None
 
     if explicit:
         offset = float(payload["start_seconds"])
@@ -123,26 +124,94 @@ def process_job(payload, progress):
     clip = work / "selected_audio.wav"
     _extract_canonical_clip(source, clip, offset, duration)
 
-    progress("transcription", 60 if not explicit else 42)
-    segments, transcription_meta = transcribe(
-        clip,
-        payload.get("transcription_model") or settings.transcription_model,
-        settings.model_dir,
-        settings.transcription_compute_type,
-        payload.get("language") or settings.language or None,
-        initial_prompt=lyrics_prompt,
-    )
-    if not segments:
-        raise PipelineError("No lyrics were recognized in the selected audio section.")
-    if selection_transcription:
-        transcription_meta["selection_pass"] = selection_transcription
-
-    detected_language = str(transcription_meta.get("detected_language") or "").lower().split("-")[0]
-    romanized_asr = romanize_segments(segments, detected_language)
     calibration = payload.get("synchronization_offset_ms")
     if calibration is None:
         calibration = settings.synchronization_offset_ms
-    karaoke = normalize_segments(romanized_asr, offset, duration, calibration_ms=calibration)
+
+    reference = payload.get("romanized_lyrics")
+
+    if reference:
+        progress("lyrics_alignment", 65)
+
+        aligned, validation = align_audio_reference(
+            clip,
+            reference,
+            offset_seconds=offset,
+            calibration_ms=calibration,
+        )
+
+        detected_language = str(
+            payload.get("language") or settings.language or ""
+        ).lower().split("-")[0]
+
+        transcription_meta = {
+            "engine": "ctc_forced_alignment",
+            "model": validation["model"],
+            "purpose": "timestamp_user_supplied_romanized_lyrics",
+            "word_timestamp_method": "ctc_forced_alignment",
+            "selection_pass": selection_transcription,
+        }
+
+        karaoke = {
+            "schema_version": "1.0",
+            "timebase": "seconds",
+            "section_offset_seconds": offset,
+            "synchronization_offset_ms": calibration,
+            "segments": aligned,
+            "alignment_status": validation["status"],
+            "alignment_confidence": validation["alignment_confidence"],
+            "supplied_lyrics_validation": validation,
+            "language": {
+                "requested": payload.get("language") or settings.language or None,
+                "detected": None,
+                "category": payload.get("category"),
+                "category_language_mapping": "not_inferred",
+            },
+            "original_transcription": [],
+        }
+    else:
+        progress("transcription", 60 if not explicit else 42)
+
+        segments, transcription_meta = transcribe(
+            clip,
+            payload.get("transcription_model") or settings.transcription_model,
+            settings.model_dir,
+            settings.transcription_compute_type,
+            payload.get("language") or settings.language or None,
+            initial_prompt=lyrics_prompt,
+        )
+        if not segments:
+            raise PipelineError("No lyrics were recognized in the selected audio section.")
+
+        if selection_transcription:
+            transcription_meta["selection_pass"] = selection_transcription
+
+        detected_language = str(
+            transcription_meta.get("detected_language") or ""
+        ).lower().split("-")[0]
+
+        romanized_asr = romanize_segments(segments, detected_language)
+        karaoke = normalize_segments(
+            romanized_asr, offset, duration, calibration_ms=calibration
+        )
+
+        karaoke["language"] = {
+            "requested": payload.get("language") or settings.language or None,
+            "detected": transcription_meta.get("detected_language"),
+            "detection_probability": transcription_meta.get("language_probability"),
+            "category": payload.get("category"),
+            "category_language_mapping": "not_inferred",
+        }
+        karaoke["original_transcription"] = copy.deepcopy(karaoke["segments"])
+
+        karaoke["alignment_confidence"] = _mean_word_confidence(
+            karaoke["segments"]
+        )
+        karaoke["supplied_lyrics_validation"] = {
+            "status": "transcribed_from_audio",
+            "timings_source": "faster_whisper_word_timestamps",
+        }
+
     karaoke["duration_seconds"] = duration
     karaoke["source_start_seconds"] = offset
     karaoke["selected_section"] = chosen
@@ -158,24 +227,6 @@ def process_job(payload, progress):
     }
     # Preserve verbatim ASR output even when trusted/corrected lyrics drive display text.
     karaoke["original_transcription"] = copy.deepcopy(karaoke["segments"])
-
-    reference = payload.get("lyrics") or payload.get("romanized_lyrics")
-    display_reference = payload.get("romanized_lyrics")
-    if reference:
-        progress("lyrics_alignment", 70)
-        aligned, validation = align_reference_lyrics(
-            karaoke["segments"], reference, detected_language, display_text=display_reference
-        )
-        karaoke["segments"] = aligned
-        karaoke["alignment_status"] = validation["status"]
-        karaoke["alignment_confidence"] = validation["alignment_confidence"]
-        karaoke["supplied_lyrics_validation"] = validation
-    else:
-        karaoke["alignment_confidence"] = _mean_word_confidence(karaoke["segments"])
-        karaoke["supplied_lyrics_validation"] = {
-            "status": "transcribed_from_audio",
-            "timings_source": "faster_whisper_word_timestamps",
-        }
 
     karaoke["alignment_method"] = transcription_meta.get("word_timestamp_method")
     karaoke["uncertain_word_count"] = sum(
@@ -210,8 +261,11 @@ def process_job(payload, progress):
         warnings.append("Automatic passage selection uses vocal transcript continuity and loudness; it does not infer chorus labels or emotional peaks.")
     if karaoke["uncertain_word_count"]:
         warnings.append("Some recognized words have low model confidence; review uncertain markers before publishing.")
-    if karaoke.get("alignment_status") in {"partial_alignment", "unmatched"}:
-        warnings.append("Some supplied lyric words could not be matched to recognized audio and have no fabricated word timestamps.")
+    if reference:
+        warnings.append(
+            "Supplied Romanized lyrics were force-aligned with a speech-trained CTC model. "
+            "Review synchronization against the song before publishing, especially for Hindi and Nepali singing."
+        )
 
     return {
         "schema_version": "1.1",

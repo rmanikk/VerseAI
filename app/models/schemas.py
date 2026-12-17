@@ -11,7 +11,7 @@ class JobOptions(BaseModel):
     mood: str | None = Field(default=None, max_length=32)
     language: str | None = Field(default=None, max_length=32)
     lyrics: str | None = Field(default=None, max_length=20000)
-    romanized_lyrics: str | None = Field(default=None, max_length=20000)
+    romanized_lyrics: str | None = Field(default=None, max_length=30000)
     transcription_model: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
     synchronization_offset_ms: float | None = Field(default=None, ge=-1000, le=1000)
     visual_instructions: str | None = Field(default=None, max_length=500)

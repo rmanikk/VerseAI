@@ -81,8 +81,52 @@ def _tokenize(text):
     return re.findall(r"\S+", str(text).strip())
 
 
+def _one_character_apart(left, right):
+    """Return True only when two non-empty tokens differ by one edit."""
+    if not left or not right or abs(len(left) - len(right)) > 1:
+        return False
+    if left == right:
+        return False
+
+    i = j = differences = 0
+    while i < len(left) and j < len(right):
+        if left[i] == right[j]:
+            i += 1
+            j += 1
+            continue
+        differences += 1
+        if differences > 1:
+            return False
+        if len(left) > len(right):
+            i += 1
+        elif len(right) > len(left):
+            j += 1
+        else:
+            i += 1
+            j += 1
+
+    differences += (len(left) - i) + (len(right) - j)
+    return differences == 1
+
+
+def _is_conservative_near_match(target, heard, recognized_word):
+    """Allow only a one-edit difference on longer, high-confidence ASR words."""
+    confidence = recognized_word.get("confidence")
+    try:
+        confidence = float(confidence)
+    except (TypeError, ValueError):
+        return False
+
+    return (
+        len(target) >= 5
+        and len(heard) >= 5
+        and confidence >= 0.75
+        and _one_character_apart(target, heard)
+    )
+
+
 def _monotonic_matches(reference, recognized, language):
-    """Minimum-edit sequence alignment; only exact normalized token matches get times."""
+    """Align exact tokens and a narrowly limited set of high-confidence near matches."""
     from app.services.lyrics.romanizer import romanize_text
 
     target = [_token_key(romanize_text(word, language)) for word in reference]
@@ -90,26 +134,47 @@ def _monotonic_matches(reference, recognized, language):
     n, m = len(target), len(heard)
     if n > 3000 or m > 3000 or n * m > 2_000_000:
         raise ValueError("Lyrics are too long for safe local alignment; split them into shorter lines.")
-    # Levenshtein matrix with deterministic tie breaking. Substitutions are not accepted as matches.
+
+    costs = [[2] * m for _ in range(n)]
+    for i in range(n):
+        for j in range(m):
+            if target[i] and target[i] == heard[j]:
+                costs[i][j] = 0
+            elif _is_conservative_near_match(target[i], heard[j], recognized[j]):
+                costs[i][j] = 1
+
     dp = [[0] * (m + 1) for _ in range(n + 1)]
-    for i in range(1, n + 1): dp[i][0] = i
-    for j in range(1, m + 1): dp[0][j] = j
+    for i in range(1, n + 1):
+        dp[i][0] = i
+    for j in range(1, m + 1):
+        dp[0][j] = j
+
     for i in range(1, n + 1):
         for j in range(1, m + 1):
-            substitution = 0 if target[i - 1] and target[i - 1] == heard[j - 1] else 2
-            dp[i][j] = min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + substitution)
+            dp[i][j] = min(
+                dp[i - 1][j] + 1,
+                dp[i][j - 1] + 1,
+                dp[i - 1][j - 1] + costs[i - 1][j - 1],
+            )
+
     mapping = {}
     i, j = n, m
     while i or j:
-        if i and j and target[i - 1] and target[i - 1] == heard[j - 1] and dp[i][j] == dp[i - 1][j - 1]:
+        if (
+            i and j and costs[i - 1][j - 1] < 2
+            and dp[i][j] == dp[i - 1][j - 1] + costs[i - 1][j - 1]
+        ):
             mapping[i - 1] = j - 1
-            i -= 1; j -= 1
+            i -= 1
+            j -= 1
         elif i and dp[i][j] == dp[i - 1][j] + 1:
             i -= 1
         elif j and dp[i][j] == dp[i][j - 1] + 1:
             j -= 1
         else:
-            i -= 1; j -= 1
+            i -= 1
+            j -= 1
+
     return mapping
 
 
@@ -134,7 +199,16 @@ def align_reference_lyrics(recognized_segments, reference_text, language, displa
         display_words = [romanize_text(word, language) for word in reference_words]
     recognized_words = [word for seg in recognized_segments for word in seg.get("words", [])]
     mapping = _monotonic_matches(reference_words, recognized_words, language)
+    from app.services.lyrics.romanizer import romanize_text
+    target_keys = [_token_key(romanize_text(word, language)) for word in reference_words]
+    approximate_indices = {
+        ref_index
+        for ref_index, recognized_index in mapping.items()
+        if target_keys[ref_index]
+        != _token_key(recognized_words[recognized_index].get("display_text", recognized_words[recognized_index].get("text", "")))
+    }
     matched = len(mapping)
+    approximate_matches = len(approximate_indices)
     ratio = matched / max(1, len(reference_words))
 
     output = []
@@ -151,7 +225,7 @@ def align_reference_lyrics(recognized_segments, reference_text, language, displa
                     "start_seconds": None, "end_seconds": None,
                     "original_start_seconds": None, "original_end_seconds": None,
                     "confidence": None, "alignment_confidence": 0.0,
-                    "uncertain": True, "matched": False,
+                    "uncertain": True, "matched": False, "approximate_match": False,
                 })
             else:
                 source = recognized_words[recognized_index]
@@ -165,8 +239,9 @@ def align_reference_lyrics(recognized_segments, reference_text, language, displa
                     "original_end_seconds": source.get("original_end_seconds"),
                     "confidence": source.get("confidence"),
                     "alignment_confidence": source.get("confidence"),
-                    "uncertain": source.get("uncertain", False),
+                    "uncertain": source.get("uncertain", False) or global_index in approximate_indices,
                     "matched": True,
+                    "approximate_match": global_index in approximate_indices,
                 })
             global_index += 1
         timed = [w for w in line_words if w["matched"] and w["start_seconds"] is not None]
@@ -193,7 +268,8 @@ def align_reference_lyrics(recognized_segments, reference_text, language, displa
         "matched_words": matched,
         "reference_words": len(reference_words),
         "unmatched_reference_words": [word for index, word in enumerate(reference_words) if index not in mapping],
-        "timings_source": "exact_monotonic_matches_to_asr_word_timestamps",
+        "approximate_matches": approximate_matches,
+        "timings_source": "exact_and_conservative_near_matches_to_asr_word_timestamps",
     }
 
 
