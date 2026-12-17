@@ -195,8 +195,13 @@ class CoreTests(unittest.TestCase):
                 Path(cmd[-1]).write_bytes(b"fake")
             with patch.object(renderer.subprocess,"run",side_effect=fake_run) as mocked:
                 renderer.render("song.wav",karaoke,out,720,1280,30)
-            self.assertIn("नमस्ते",out.with_suffix(".ass").read_text(encoding="utf-8"))
-            self.assertTrue(out.with_suffix(".background.jpg").exists())
+            ass = out.with_suffix(".ass").read_text(encoding="utf-8")
+            self.assertIn("नमस्ते", ass)
+            self.assertIn("Alignment", ass)
+            self.assertIn(r"\kf", ass)
+            self.assertIn("&H00FFDC00", ass)
+            self.assertIn("&H00FFFFFF", ass)
+            self.assertFalse(out.with_suffix(".background.jpg").exists())
             self.assertTrue(out.exists())
             self.assertEqual(mocked.call_args.kwargs["cwd"],Path(tmp))
 

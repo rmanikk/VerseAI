@@ -147,7 +147,7 @@ def process_job(payload, progress):
     karaoke["source_start_seconds"] = offset
     karaoke["selected_section"] = chosen
     karaoke["mood"] = payload.get("mood")
-    karaoke["background_provider"] = payload.get("background_provider") or settings.background_provider
+    karaoke["background_provider"] = "solid_black"
     karaoke["visual_instructions"] = payload.get("visual_instructions")
     karaoke["language"] = {
         "requested": payload.get("language") or settings.language or None,
@@ -183,11 +183,6 @@ def process_job(payload, progress):
         for word in segment.get("words", []) if word.get("uncertain")
     )
 
-    # On the default single-worker laptop setup, free ASR weights before CPU diffusion.
-    if karaoke["background_provider"] == "diffusers_local" and settings.max_concurrent_jobs == 1:
-        from app.services.lyrics.transcriber import unload_model
-        unload_model()
-
     progress("video_rendering", 78)
     video = render(
         clip,
@@ -197,7 +192,7 @@ def process_job(payload, progress):
         payload.get("height", settings.video_height),
         payload.get("fps", settings.video_fps),
         settings.video_font,
-        payload.get("background", "dark_gradient"),
+        "black",
     )
 
     progress("output_validation", 94)
