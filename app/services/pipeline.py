@@ -33,7 +33,9 @@ def _prepare_reference(payload):
         )
         error.code = "LYRIC_LANGUAGE_REQUIRED"
         raise error
-    display = payload.get("romanized_lyrics") if payload.get("lyrics") else None
+    # Romanized display text is generated internally by VerseAI.
+    # Never use legacy or client-supplied Romanized lyrics as a correction.
+    display = None
     return source, display, language or None
 
 
