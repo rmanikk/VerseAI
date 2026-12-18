@@ -15,12 +15,13 @@
     "alignment_method": {"type": ["string", "null"]},
     "alignment_confidence": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
     "uncertain_word_count": {"type": "integer", "minimum": 0},
-    "alignment_status": {"enum": ["word_timestamps", "segment_timestamps_only", "aligned", "partial_alignment", "unmatched"]},
+    "alignment_status": {"enum": ["word_timestamps", "segment_timestamps_only", "aligned_unverified", "partial_alignment", "low_confidence", "unmatched"]},
     "language": {"type": "object"},
     "supplied_lyrics_validation": {"type": "object"},
     "original_transcription": {"type": "array", "items": {"$ref": "#/$defs/segment"}},
+    "original_supplied_lyrics": {"type": ["string", "null"]},
     "mood": {"type": ["string", "null"]},
-    "background_provider": {"enum": ["procedural", "diffusers_local"]},
+    "background_provider": {"enum": ["procedural", "diffusers_local", "solid_black"]},
     "visual_instructions": {"type": ["string", "null"]},
     "segments": {
       "type": "array",
@@ -43,7 +44,10 @@
         "alignment_confidence": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
         "uncertain": {"type": "boolean"},
         "matched": {"type": "boolean"},
-        "timing_warning": {"type": ["string", "null"]}
+        "timing_warning": {"type": ["string", "null"]},
+        "timestamp_assigned": {"type": "boolean"},
+        "ctc_token_posterior_mean": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+        "ctc_token_blank_margin_mean": {"type": ["number", "null"], "minimum": -1, "maximum": 1}
       }
     },
     "word": {

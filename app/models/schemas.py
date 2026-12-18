@@ -9,9 +9,9 @@ class JobOptions(BaseModel):
     end_seconds: float | None = Field(default=None, gt=0)
     category: str | None = Field(default=None, max_length=80)
     mood: str | None = Field(default=None, max_length=32)
-    language: str | None = Field(default=None, max_length=32)
-    lyrics: str | None = Field(default=None, max_length=20000)
-    romanized_lyrics: str | None = Field(default=None, max_length=30000)
+    language: str | None = Field(default=None, max_length=32, description="Explicit language code; Hindi/Nepali Devanagari lyrics require hi or ne.")
+    lyrics: str | None = Field(default=None, max_length=20000, description="Original lyrics supplied by VerseServer; source of truth for CTC alignment and displayed wording.")
+    romanized_lyrics: str | None = Field(default=None, max_length=30000, description="Optional Romanized display correction corresponding word-for-word to lyrics; legacy Romanized-only input is also accepted.")
     transcription_model: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
     synchronization_offset_ms: float | None = Field(default=None, ge=-1000, le=1000)
     visual_instructions: str | None = Field(default=None, max_length=500)
@@ -29,6 +29,10 @@ class JobOptions(BaseModel):
             raise ValueError("end_seconds must be greater than start_seconds")
         if abs((self.width / self.height) - (9 / 16)) > 0.02:
             raise ValueError("width and height must use a 9:16 vertical aspect ratio")
+        if self.lyrics and any("\u0900" <= char <= "\u097f" for char in self.lyrics):
+            language = (self.language or "").lower().replace("_", "-").split("-")[0]
+            if language not in {"hi", "ne", "hindi", "nepali"}:
+                raise ValueError("Devanagari lyrics require explicit language='hi' or language='ne'.")
         return self
 
 
@@ -56,8 +60,8 @@ class RevisionRequest(BaseModel):
     revision_idempotency_key: str = Field(min_length=1, max_length=128)
     reason: Literal["unsuitable_section", "incorrect_lyrics", "incorrect_synchronization", "incorrect_timestamp", "video_rendering", "category_language", "general"]
     feedback: str = Field(default="", max_length=4000)
-    corrected_lyrics: str | None = Field(default=None, max_length=20000)
-    corrected_romanized_lyrics: str | None = Field(default=None, max_length=20000)
+    corrected_lyrics: str | None = Field(default=None, max_length=20000, description="Corrected original-script lyric text used as CTC source text.")
+    corrected_romanized_lyrics: str | None = Field(default=None, max_length=20000, description="Romanized display correction; retains one-to-one word correspondence with corrected_lyrics.")
     start_seconds: float | None = Field(default=None, ge=0)
     end_seconds: float | None = Field(default=None, gt=0)
     category: str | None = Field(default=None, max_length=80)

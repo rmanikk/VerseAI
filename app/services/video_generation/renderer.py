@@ -54,6 +54,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
 
     rows = []
+    accent = "&H00FFDC00&"  # ASS stores colours as AABBGGRR; RGB display accent is #00DCFF.
+    white = "&H00FFFFFF&"
 
     for seg in karaoke.get("segments", []):
         words = seg.get("words", [])
@@ -63,56 +65,46 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             and word.get("end_seconds") is not None
         ]
 
-        full_alignment = bool(words) and len(timed_words) == len(words)
         display_line = str(seg.get("display_text", seg.get("text", ""))).strip()
+        if not display_line:
+            continue
+        if timed_words:
+            line_start = max(0.0, min(float(word["start_seconds"]) for word in timed_words))
+            line_end = min(duration, max(float(word["end_seconds"]) for word in timed_words))
+            if line_end <= line_start:
+                continue
 
-        if full_alignment:
-            parts = []
-
-            cursor = max(0.0, float(words[0]["start_seconds"]))
-
-            for word in words:
-                word_start = min(duration, max(0.0, float(word["start_seconds"])))
-                word_end = min(duration, max(word_start, float(word["end_seconds"])))
-
-                gap_cs = max(0, int(round((word_start - cursor) * 100)))
-                if gap_cs:
-                    parts.append(f"{{\\k{gap_cs}}} ")
-
-                word_duration_cs = max(1, int(round((word_end - word_start) * 100)))
-                word_text = _safe_ass(
-                    word.get("display_text", word.get("text", ""))
+            # The base line remains visible across pauses. Highlight overlays use
+            # each accepted word's actual start/end, so a held word is not extended
+            # through the following silence and uncertain words receive no timing.
+            base = f"{{\\an5\\q0\\c{white}\\fad(60,90)}}{_safe_ass(display_line)}"
+            rows.append(
+                f"Dialogue: 0,{_ass_time(line_start)},{_ass_time(line_end)},Main,,0,0,0,,{base}"
+            )
+            display_words = [word for word in words]
+            for word_index, word in enumerate(display_words):
+                if word.get("start_seconds") is None or word.get("end_seconds") is None:
+                    continue
+                word_start = max(0.0, min(duration, float(word["start_seconds"])))
+                word_end = max(word_start, min(duration, float(word["end_seconds"])))
+                if word_end <= word_start:
+                    continue
+                parts = []
+                for index, part in enumerate(display_words):
+                    part_text = _safe_ass(part.get("display_text", part.get("text", "")))
+                    color = accent if index == word_index else white
+                    parts.append(f"{{\\c{color}}}{part_text}{{\\c{white}}}")
+                active = f"{{\\an5\\q0\\fad(0,0)}}{' '.join(parts)}"
+                rows.append(
+                    f"Dialogue: 1,{_ass_time(word_start)},{_ass_time(word_end)},Main,,0,0,0,,{active}"
                 )
-                if word_text:
-                    parts.append(f"{{\\kf{word_duration_cs}}}{word_text} ")
-
-                cursor = max(cursor, word_end)
-
-            text = "".join(parts).strip()
-            start = min(float(word["start_seconds"]) for word in words)
-            end = max(float(word["end_seconds"]) for word in words)
-
-        elif timed_words:
-            # Partial alignment: show the line, but do not invent per-word timings.
-            text = _safe_ass(display_line)
-            start = min(float(word["start_seconds"]) for word in timed_words)
-            end = max(float(word["end_seconds"]) for word in timed_words)
-
-        else:
-            text = _safe_ass(display_line)
-            start = seg.get("start_seconds")
-            end = seg.get("end_seconds")
-
-        if start is None or end is None or not text:
             continue
 
-        start = max(0.0, float(start))
-        end = min(duration, float(end))
-
-        if end <= start:
+        # Legacy segment-only timing remains supported for older result payloads.
+        start, end = seg.get("start_seconds"), seg.get("end_seconds")
+        if start is None or end is None or float(end) <= float(start):
             continue
-
-        text = f"{{\\an5\\q0\\fad(60,90)}}{text}"
+        text = f"{{\\an5\\q0\\c{white}\\fad(60,90)}}{_safe_ass(display_line)}"
         rows.append(
             f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Main,,0,0,0,,{text}"
         )

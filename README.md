@@ -1,16 +1,18 @@
 # VerseAI
 
-VerseAI is an independent Python/FastAPI service that accepts authorized audio from VerseServer, selects or honors a song section, transcribes lyrics, produces Romanized display text, synchronizes available word timings, and renders a vertical lyric Reel. VerseServer remains the system of record and owns approvals, permanent storage, and publishing. VerseAI does not connect to its database or Backblaze B2.
+VerseAI is an independent Python/FastAPI service that accepts authorized audio and, when available, trusted original lyrics from VerseServer. For supplied lyrics, VerseAI aligns those exact words to the song audio and uses them as the displayed text source. It preserves original text and separately creates Romanized display text for Hindi/Nepali. Whisper transcription remains a fallback for requests without supplied lyrics and is not the primary lyric source when lyrics are supplied. VerseServer remains the system of record and owns approvals, permanent storage, and publishing. VerseAI does not connect to its database or Backblaze B2.
 
 ## Processing and limitations
 
 The API uses authenticated `/v1` routes and a bounded local worker. SQLite persists job states and idempotency across restarts. Each attempt uses temporary files and is retained for configured cleanup/acknowledgement. Use one service instance per data directory. Move queue/state to shared infrastructure before multi-instance deployment.
 
-An explicit start/end range is validated and honored. Without it, VerseAI ranks up to five alternatives using transcript continuity, section length, and loudness; it does not claim to recognize choruses or objectively choose the best part. Faster-Whisper provides word timestamps, but these are not a singing-specific forced alignment. Supplied/corrected text is matched conservatively to recognized words. Unmatched words have null times; confidence and uncertainty remain visible.
+When `lyrics` is supplied, VerseAI runs a local CTC forced aligner directly against the original script. It does not transcribe or replace those lyrics. With no explicit timestamps, the same aligned source lyrics provide candidate vocal passages, so section selection does not depend on Whisper. With timestamps, the provided range is honored. Word timing is taken from CTC frame paths; CTC posterior and blank-margin checks reject weak words and return explicit `partial_alignment`, `low_confidence`, or `unmatched` states. Even high-scoring output is marked `aligned_unverified`: the model is speech-trained, not singing-trained, and its scores are heuristics rather than calibrated proof. Unmatched words have null times.
+
+The supplied `lyrics` field preserves VerseServer's original text. For Hindi/Nepali Devanagari, provide `language: "hi"` or `"ne"`; VerseAI romanizes for display and the CTC model aligns the original Devanagari. English remains unchanged. Optional `romanized_lyrics` is a display correction only when `lyrics` is present; it must retain the same lines and word order/count. Romanized-only input remains supported for compatibility. A category is not used to guess language.
 
 Nepali/Hindi display text uses an included rule-based Romanizer with common colloquial spellings; original ASR text is preserved separately. Review Romanization for dialect, names, and song-specific spellings. English tokens are retained. No lyric is sent to background image generation or invented by it.
 
-FFmpeg renders a 9:16 video with one adaptive lyric-safe background and word highlighting from the same timing JSON. The default background is procedural and is reported as such. An optional local Diffusers provider is available only when dependencies and model weights are installed explicitly. On an 8 GB RAM / 2 GB graphics laptop, CPU diffusion may be slow or fail; procedural fallback is recommended. The AI provider does not automatically download weights.
+FFmpeg renders a 9:16 video and derives its word highlights from the same karaoke timestamps. The current job pipeline still requests a solid black background; the separate procedural/Diffusers background modules are not connected to this job path. This lyric-alignment change preserves that renderer behavior.
 
 ## Windows prerequisites
 
@@ -33,6 +35,22 @@ Copy-Item .env.example .env
 ```
 
 Set `VERSEAI_SERVICE_TOKEN` in `.env` to a random secret of at least 32 characters, shared only with VerseServer through a secret store. Keep `.env` out of source control. Review the remaining options in `.env.example`. Do not put Backblaze credentials in VerseAI.
+
+### Optional supplied-lyrics alignment model
+
+The model used by the CTC adapter is the Apache-2.0 Mimia student CTC forced-alignment model, distilled from Omnilingual ASR CTC 300M v2 and trained on FLEURS audio in 102 languages. The model card lists the 10.9 MB `student-s6-r4fix.int8.onnx` weights. The required `tokens.txt` is in the corresponding Omnilingual CTC v2 vocabulary repository. FLEURS includes Hindi and Nepali, and the vocabulary is character based, but this documents speech/language coverage rather than reliability on singing. Neither singing accuracy nor this local model's results on VerseAI audio have been validated.
+
+Install the optional CPU runtime and download the two exact assets explicitly:
+
+```powershell
+python -m pip install -r requirements-alignment.txt
+python -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='clairemcw/mimia-student-aligner', local_dir='models/alignment/mimia-student-aligner', allow_patterns=['student-s6-r4fix.int8.onnx'])"
+python -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='clairemcw/omnilingual-asr-300M-ctc-v2-int8', local_dir='models/alignment/omnilingual', allow_patterns=['tokens.txt'])"
+```
+
+The model card documents a 16 kHz mono waveform and a 50 Hz output frame rate with a 10,288-character vocabulary. VerseAI checks the model/tokenizer files lazily at job processing time and never downloads them at API startup. Defaults live in `models/alignment/`; override `VERSEAI_ALIGNMENT_MODEL_PATH` and `VERSEAI_ALIGNMENT_TOKENS_PATH` when needed. To contain memory use on an 8 GB development machine, the default maximum audio length is 420 seconds and a single alignment is limited to 5,000 normalized characters. If the model, vocabulary, or a required script character is absent/incompatible, supplied-lyrics jobs fail clearly; they do not silently fall back to Whisper. The thresholds `VERSEAI_ALIGNMENT_MIN_TOKEN_POSTERIOR` and `VERSEAI_ALIGNMENT_MIN_WORD_MARGIN` are conservative, uncalibrated gates and must be evaluated on permitted real songs.
+
+The model cards are [Mimia student aligner](https://huggingface.co/clairemcw/mimia-student-aligner) and [Omnilingual CTC v2 tokens/model](https://huggingface.co/clairemcw/omnilingual-asr-300M-ctc-v2-int8). Both list Apache-2.0 for their model assets.
 
 ### Optional transcription engine and weights
 
@@ -69,13 +87,13 @@ python -m pip install -r requirements-dev.txt
 python -m pytest -q
 ```
 
-The automated FFmpeg render smoke test uses synthetic audio and does not load AI models. Mocked tests validate transcription and local diffusion interfaces, not model quality. See [`docs/manual-test.md`](docs/manual-test.md) for a real-audio procedure.
+The automated FFmpeg render smoke test uses synthetic audio. CTC tests use synthetic logits and mocked inference; they test data handling and rejection logic, not actual speech or singing alignment quality. See [`docs/manual-test.md`](docs/manual-test.md) for a real-audio procedure.
 
 ## API and VerseServer
 
 All `/v1` operations require `Authorization: Bearer <token>`. Submit multipart audio at `POST /v1/jobs`, poll `GET /v1/jobs/{id}`, fetch `GET /v1/jobs/{id}/result`, download `GET /v1/jobs/{id}/video`, and submit corrections with `POST /v1/jobs/{id}/revisions`. VerseServer should acknowledge temporary artifact cleanup only after storing the result and video. There are no callback or arbitrary remote URL inputs.
 
-See [`docs/integration-contract.md`](docs/integration-contract.md), [`docs/karaoke-schema.json`](docs/karaoke-schema.json), and [`docs/examples/karaoke.json`](docs/examples/karaoke.json). VerseServer source was not available in this workspace, so route/status/category/database conventions there still require confirmation before production integration.
+For supplied-lyrics processing, VerseServer should send its original lyric text in the existing `lyrics` option and an explicit `language` for Devanagari (`hi` or `ne`). It may send a separate `romanized_lyrics` correction for display, which never replaces the original words used by the aligner. See [`docs/integration-contract.md`](docs/integration-contract.md), [`docs/karaoke-schema.json`](docs/karaoke-schema.json), and [`docs/examples/karaoke.json`](docs/examples/karaoke.json). VerseServer source was not available in this workspace, so its actual field meanings/category conventions still require confirmation before production integration.
 
 ## Troubleshooting
 

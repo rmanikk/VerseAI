@@ -1,4 +1,4 @@
-"""Single-reference pipeline: the extracted clip feeds ASR, timing, and video audio."""
+"""Process source audio using supplied-lyrics CTC alignment or legacy ASR fallback."""
 
 import copy
 import json
@@ -17,6 +17,96 @@ from app.services.video_generation.renderer import render
 
 class PipelineError(ValueError):
     code = "PROCESSING_FAILED"
+
+
+def _prepare_reference(payload):
+    """Return source lyrics, optional display correction, and normalized language."""
+    source = payload.get("lyrics") or payload.get("romanized_lyrics")
+    if not source:
+        return None, None, None
+    language = str(payload.get("language") or settings.language or "").strip().lower().replace("_", "-").split("-")[0]
+    language = {"hindi": "hi", "nepali": "ne", "english": "en"}.get(language, language)
+    has_devanagari = any("\u0900" <= char <= "\u097f" for char in source)
+    if has_devanagari and language not in {"hi", "ne"}:
+        error = PipelineError(
+            "Devanagari lyrics require an explicit language='hi' or language='ne'; category is not used to guess."
+        )
+        error.code = "LYRIC_LANGUAGE_REQUIRED"
+        raise error
+    display = payload.get("romanized_lyrics") if payload.get("lyrics") else None
+    return source, display, language or None
+
+
+def _slice_aligned_segments(segments, source_start, source_end, calibration_ms):
+    """Project full-song CTC times into the selected clip without inventing times."""
+    duration = source_end - source_start
+    delta = float(calibration_ms) / 1000.0
+    selected = []
+    for segment in segments:
+        relevant_words = []
+        for source_word in segment.get("words", []):
+            word = dict(source_word)
+            start = word.get("start_seconds")
+            end = word.get("end_seconds")
+            overlaps = start is not None and end is not None and end > source_start and start < source_end
+            if overlaps:
+                relative_start = max(0.0, min(duration, float(start) - source_start + delta))
+                relative_end = max(0.0, min(duration, float(end) - source_start + delta))
+                if relative_end > relative_start:
+                    word.update({
+                        "start_seconds": round(relative_start, 3),
+                        "end_seconds": round(relative_end, 3),
+                        "original_start_seconds": round(source_start + relative_start, 3),
+                        "original_end_seconds": round(source_start + relative_end, 3),
+                        "matched": True,
+                        "timestamp_assigned": True,
+                    })
+                else:
+                    overlaps = False
+            if not overlaps:
+                word.update({
+                    "start_seconds": None, "end_seconds": None,
+                    "original_start_seconds": None, "original_end_seconds": None,
+                    "matched": False, "timestamp_assigned": False,
+                    "uncertain": True,
+                })
+            relevant_words.append(word)
+        timed = [word for word in relevant_words if word.get("timestamp_assigned")]
+        if not timed:
+            continue
+        selected.append({
+            **segment,
+            "start_seconds": min(word["start_seconds"] for word in timed),
+            "end_seconds": max(word["end_seconds"] for word in timed),
+            "original_start_seconds": min(word["original_start_seconds"] for word in timed),
+            "original_end_seconds": max(word["original_end_seconds"] for word in timed),
+            "words": relevant_words,
+        })
+    return selected
+
+
+def _section_alignment_validation(segments, full_validation):
+    words = [word for segment in segments for word in segment.get("words", [])]
+    matched = [word for word in words if word.get("timestamp_assigned")]
+    total = len(words)
+    if not matched:
+        status = "unmatched"
+    elif len(matched) < total:
+        status = "partial_alignment"
+    else:
+        status = "aligned_unverified"
+    confidences = [word["alignment_confidence"] for word in matched if word.get("alignment_confidence") is not None]
+    return {
+        **full_validation,
+        "status": status,
+        "validation": "ctc_posterior_heuristic_unverified_for_singing",
+        "matched_ratio": round(len(matched) / max(1, total), 4),
+        "matched_words": len(matched),
+        "reference_words": total,
+        "untimestamped_words": total - len(matched),
+        "unmatched_reference_words": [word.get("text", "") for word in words if not word.get("timestamp_assigned")],
+        "alignment_confidence": round(sum(confidences) / len(confidences), 4) if confidences else 0.0,
+    }
 
 
 def _extract_canonical_clip(source, output, offset, duration):
@@ -55,7 +145,20 @@ def process_job(payload, progress):
 
     explicit = payload.get("start_seconds") is not None
     target_duration = min(60.0, float(payload.get("target_duration_seconds", 60.0)))
-    lyrics_prompt = payload.get("romanized_lyrics") or payload.get("lyrics") or None
+    supplied_lyrics, display_lyrics, supplied_language = _prepare_reference(payload)
+    lyrics_prompt = None
+    full_aligned = None
+    full_alignment_validation = None
+    if supplied_lyrics:
+        progress("lyrics_alignment", 18)
+        full_aligned, full_alignment_validation = align_audio_reference(
+            source,
+            supplied_lyrics,
+            offset_seconds=0.0,
+            calibration_ms=0.0,
+            language=supplied_language,
+            display_text=display_lyrics,
+        )
 
     if explicit:
         offset = float(payload["start_seconds"])
@@ -76,17 +179,32 @@ def process_job(payload, progress):
         alternatives = []
         selection_transcription = None
     else:
-        progress("transcription", 20)
-        full_segments, selection_meta = transcribe(
-            source,
-            payload.get("transcription_model") or settings.transcription_model,
-            settings.model_dir,
-            settings.transcription_compute_type,
-            payload.get("language") or settings.language or None,
-            initial_prompt=lyrics_prompt,
-        )
-        if not full_segments:
-            raise PipelineError("No lyric-bearing vocal segments were recognized in the song.")
+        if supplied_lyrics:
+            full_segments = [
+                segment for segment in full_aligned
+                if segment.get("start_seconds") is not None and segment.get("end_seconds") is not None
+            ]
+            selection_meta = {
+                "engine": "ctc_forced_alignment",
+                "model": full_alignment_validation["model"],
+                "purpose": "supplied_lyrics_section_selection",
+            }
+            if not full_segments:
+                error = PipelineError("The supplied lyrics could not be confidently located in the audio.")
+                error.code = "LYRICS_NOT_ALIGNED"
+                raise error
+        else:
+            progress("transcription", 20)
+            full_segments, selection_meta = transcribe(
+                source,
+                payload.get("transcription_model") or settings.transcription_model,
+                settings.model_dir,
+                settings.transcription_compute_type,
+                payload.get("language") or settings.language or None,
+                initial_prompt=lyrics_prompt,
+            )
+            if not full_segments:
+                raise PipelineError("No lyric-bearing vocal segments were recognized in the song.")
 
         progress("section_selection", 46)
         windows = loudness_windows(source, full_duration)
@@ -128,28 +246,25 @@ def process_job(payload, progress):
     if calibration is None:
         calibration = settings.synchronization_offset_ms
 
-    reference = payload.get("romanized_lyrics")
-
-    if reference:
+    if supplied_lyrics:
         progress("lyrics_alignment", 65)
-
-        aligned, validation = align_audio_reference(
-            clip,
-            reference,
-            offset_seconds=offset,
-            calibration_ms=calibration,
-        )
-
-        detected_language = str(
-            payload.get("language") or settings.language or ""
-        ).lower().split("-")[0]
+        aligned = _slice_aligned_segments(full_aligned, offset, end, calibration)
+        validation = _section_alignment_validation(aligned, full_alignment_validation)
+        if validation["matched_words"] == 0:
+            error = PipelineError(
+                "No supplied lyric word passed the CTC confidence checks in the selected audio section."
+            )
+            error.code = "LYRICS_NOT_ALIGNED"
+            raise error
 
         transcription_meta = {
             "engine": "ctc_forced_alignment",
             "model": validation["model"],
-            "purpose": "timestamp_user_supplied_romanized_lyrics",
+            "purpose": "timestamp_original_user_supplied_lyrics",
             "word_timestamp_method": "ctc_forced_alignment",
             "selection_pass": selection_transcription,
+            "detected_language": supplied_language,
+            "language_source": "explicit" if supplied_language else "not_required_for_latin_script",
         }
 
         karaoke = {
@@ -162,12 +277,13 @@ def process_job(payload, progress):
             "alignment_confidence": validation["alignment_confidence"],
             "supplied_lyrics_validation": validation,
             "language": {
-                "requested": payload.get("language") or settings.language or None,
-                "detected": None,
+                "requested": supplied_language,
+                "detected": supplied_language,
                 "category": payload.get("category"),
                 "category_language_mapping": "not_inferred",
             },
             "original_transcription": [],
+            "original_supplied_lyrics": supplied_lyrics,
         }
     else:
         progress("transcription", 60 if not explicit else 42)
@@ -218,15 +334,15 @@ def process_job(payload, progress):
     karaoke["mood"] = payload.get("mood")
     karaoke["background_provider"] = "solid_black"
     karaoke["visual_instructions"] = payload.get("visual_instructions")
-    karaoke["language"] = {
-        "requested": payload.get("language") or settings.language or None,
-        "detected": transcription_meta.get("detected_language"),
-        "detection_probability": transcription_meta.get("language_probability"),
-        "category": payload.get("category"),
-        "category_language_mapping": "not_inferred",
-    }
-    # Preserve verbatim ASR output even when trusted/corrected lyrics drive display text.
-    karaoke["original_transcription"] = copy.deepcopy(karaoke["segments"])
+    if not supplied_lyrics:
+        karaoke["language"] = {
+            "requested": payload.get("language") or settings.language or None,
+            "detected": transcription_meta.get("detected_language"),
+            "detection_probability": transcription_meta.get("language_probability"),
+            "category": payload.get("category"),
+            "category_language_mapping": "not_inferred",
+        }
+        karaoke["original_transcription"] = copy.deepcopy(karaoke["segments"])
 
     karaoke["alignment_method"] = transcription_meta.get("word_timestamp_method")
     karaoke["uncertain_word_count"] = sum(
@@ -261,11 +377,13 @@ def process_job(payload, progress):
         warnings.append("Automatic passage selection uses vocal transcript continuity and loudness; it does not infer chorus labels or emotional peaks.")
     if karaoke["uncertain_word_count"]:
         warnings.append("Some recognized words have low model confidence; review uncertain markers before publishing.")
-    if reference:
+    if supplied_lyrics:
         warnings.append(
-            "Supplied Romanized lyrics were force-aligned with a speech-trained CTC model. "
-            "Review synchronization against the song before publishing, especially for Hindi and Nepali singing."
+            "VerseAI used the supplied lyrics as the text source and force-aligned their original script. "
+            "The speech-trained CTC timing confidence is heuristic and unverified for singing; review against the song before publishing."
         )
+        if karaoke["alignment_status"] != "aligned_unverified":
+            warnings.append("Some supplied words were not confidently aligned and have no word timestamps.")
 
     return {
         "schema_version": "1.1",

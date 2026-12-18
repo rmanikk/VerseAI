@@ -54,6 +54,17 @@ class Settings:
     language: str = os.getenv("VERSEAI_DEFAULT_LANGUAGE", "")
     synchronization_offset_ms: float = float(os.getenv("VERSEAI_SYNC_OFFSET_MS", "0"))
     uncertain_word_threshold: float = float(os.getenv("VERSEAI_UNCERTAIN_WORD_THRESHOLD", "0.45"))
+    alignment_model_path: Path = _config_path(
+        "VERSEAI_ALIGNMENT_MODEL_PATH",
+        ROOT / "models" / "alignment" / "mimia-student-aligner" / "student-s6-r4fix.int8.onnx",
+    )
+    alignment_tokens_path: Path = _config_path(
+        "VERSEAI_ALIGNMENT_TOKENS_PATH",
+        ROOT / "models" / "alignment" / "omnilingual" / "tokens.txt",
+    )
+    alignment_min_token_posterior: float = float(os.getenv("VERSEAI_ALIGNMENT_MIN_TOKEN_POSTERIOR", "0.15"))
+    alignment_min_word_margin: float = float(os.getenv("VERSEAI_ALIGNMENT_MIN_WORD_MARGIN", "0.02"))
+    alignment_max_audio_seconds: int = int(os.getenv("VERSEAI_ALIGNMENT_MAX_AUDIO_SECONDS", "420"))
     video_width: int = int(os.getenv("VERSEAI_VIDEO_WIDTH", "720"))
     video_height: int = int(os.getenv("VERSEAI_VIDEO_HEIGHT", "1280"))
     video_fps: int = int(os.getenv("VERSEAI_VIDEO_FPS", "30"))

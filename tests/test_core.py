@@ -27,6 +27,12 @@ class CoreTests(unittest.TestCase):
     def test_video_output_must_be_vertical_9_by_16(self):
         with self.assertRaises(ValueError): JobOptions(width=720,height=720)
 
+    def test_devanagari_source_lyrics_require_explicit_hindi_or_nepali_language(self):
+        with self.assertRaisesRegex(ValueError, "explicit language"):
+            JobOptions(lyrics="तुमसे मुझे प्यार है")
+        self.assertEqual(JobOptions(lyrics="तुमसे मुझे प्यार है", language="hi").language, "hi")
+        self.assertEqual(JobOptions(lyrics="म तिमीलाई माया गर्छु", language="ne").language, "ne")
+
     def test_versioned_karaoke_schema_is_valid_json(self):
         schema=json.loads((Path(__file__).parents[1]/"docs"/"karaoke-schema.json").read_text(encoding="utf-8"))
         self.assertEqual(schema["properties"]["schema_version"]["const"],"1.0")
@@ -231,20 +237,39 @@ class CoreTests(unittest.TestCase):
     def test_renderer_writes_unicode_ass_and_uses_ffmpeg(self):
         with tempfile.TemporaryDirectory() as tmp:
             out=Path(tmp)/"out.mp4"
-            karaoke={"duration_seconds":1.0,"source_start_seconds":42.5,"segments":[{"text":"नमस्ते","start_seconds":0.1,"end_seconds":.8,"words":[{"text":"नमस्ते","start_seconds":.1,"end_seconds":.8}]}]}
+            karaoke={"duration_seconds":1.0,"source_start_seconds":42.5,"segments":[{"text":"नमस्ते","display_text":"namaste","start_seconds":0.1,"end_seconds":.8,"words":[{"text":"नमस्ते","display_text":"namaste","start_seconds":.1,"end_seconds":.8}]}]}
             def fake_run(cmd,**kwargs):
                 Path(cmd[-1]).write_bytes(b"fake")
             with patch.object(renderer.subprocess,"run",side_effect=fake_run) as mocked:
                 renderer.render("song.wav",karaoke,out,720,1280,30)
             ass = out.with_suffix(".ass").read_text(encoding="utf-8")
-            self.assertIn("नमस्ते", ass)
-            self.assertIn("Alignment", ass)
-            self.assertIn(r"\kf", ass)
+            self.assertIn("namaste", ass)
+            self.assertNotIn("नमस्ते", ass)
+            self.assertIn(r"\c&H00FFDC00&", ass)
+            self.assertEqual(ass.count("Dialogue:"), 2)
+            self.assertIn("Dialogue: 1,0:00:00.10,0:00:00.80", ass)
             self.assertIn("&H00FFDC00", ass)
             self.assertIn("&H00FFFFFF", ass)
             self.assertFalse(out.with_suffix(".background.jpg").exists())
             self.assertTrue(out.exists())
             self.assertEqual(mocked.call_args.kwargs["cwd"],Path(tmp))
+
+    def test_renderer_uses_exact_word_intervals_and_preserves_pauses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "pause.mp4"
+            karaoke = {"duration_seconds": 1, "segments": [{
+                "text": "I love", "display_text": "I love", "start_seconds": .1, "end_seconds": .8,
+                "words": [
+                    {"text": "I", "display_text": "I", "start_seconds": .1, "end_seconds": .2},
+                    {"text": "love", "display_text": "love", "start_seconds": .5, "end_seconds": .8},
+                ],
+            }]}
+            with patch.object(renderer.subprocess, "run", side_effect=lambda cmd, **_: Path(cmd[-1]).write_bytes(b"fake")):
+                renderer.render("tone.wav", karaoke, output, 360, 640, 24)
+            events = [line for line in output.with_suffix(".ass").read_text(encoding="utf-8").splitlines() if line.startswith("Dialogue: 1,")]
+            self.assertEqual(len(events), 2)
+            self.assertIn("Dialogue: 1,0:00:00.10,0:00:00.20", events[0])
+            self.assertIn("Dialogue: 1,0:00:00.50,0:00:00.80", events[1])
 
     @unittest.skipUnless(__import__("shutil").which("ffmpeg") and __import__("shutil").which("ffprobe"), "FFmpeg tools are required")
     def test_real_ffmpeg_render_has_valid_portrait_video_and_audio(self):

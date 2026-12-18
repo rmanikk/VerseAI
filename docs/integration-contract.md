@@ -26,8 +26,8 @@ Options example:
   "start_seconds": null,
   "end_seconds": null,
   "category": "Global",
-  "language": null,
-  "lyrics": null,
+  "language": "ne",
+  "lyrics": "म तिमीलाई माया गर्छु",
   "romanized_lyrics": null,
   "width": 720,
   "height": 1280,
@@ -38,7 +38,9 @@ Options example:
 }
 ```
 
-Both timestamps must be null or supplied. Supplied ranges are duration-validated and honored. If absent, the service ranks distinct transcript-continuous candidates using vocal coverage proxy, duration and loudness. The score is heuristic metadata, not an objective quality claim. `language` accepts an explicit Whisper language code; null uses detection. `lyrics` can hold source-script reference lyrics. `romanized_lyrics` can hold an explicit display correction. The service validates supplied wording against recognized word tokens and keeps unmatched tokens untimed.
+Both timestamps must be null or supplied. Supplied ranges are duration-validated and honored. When `lyrics` is supplied, it is the source text of truth: VerseAI force-aligns those exact words to audio and never replaces them with Whisper output. English can use normal Roman script. Hindi and Nepali should use Devanagari with `language: "hi"` or `"ne"`; category is not used to infer language. Mixed English/Devanagari is accepted with explicit Hindi/Nepali language metadata. `romanized_lyrics` is an optional display correction when `lyrics` is present and must preserve line count, word order, and word count. Original lyrics are preserved separately in result metadata.
+
+With no timestamp range, VerseAI force-aligns the supplied lyrics against the full source audio and ranks candidate vocal passages from those word positions and loudness. This path does not require Whisper. For supplied-lyrics processing, install the optional CTC requirements and local ONNX/tokenizer files documented in README; startup does not download model files. Without supplied lyrics, the existing Whisper fallback remains available. Missing or incompatible CTC files produce an explicit processing error and do not trigger Whisper substitution.
 
 Accepted response:
 
@@ -72,7 +74,7 @@ $accepted = curl.exe -sS -X POST http://127.0.0.1:8000/v1/jobs `
   -H "Authorization: Bearer $token" `
   -H "Idempotency-Key: verse-request-123" `
   -F "request_id=verse-request-123" `
-  -F 'options={"target_duration_seconds":30,"start_seconds":null,"end_seconds":null,"category":"Global","language":"en"}' `
+  -F 'options={"target_duration_seconds":30,"start_seconds":null,"end_seconds":null,"category":"Nepali","language":"ne","lyrics":"म तिमीलाई माया गर्छु","romanized_lyrics":null}' `
   -F "audio=@C:\Audio\approved-song.mp3;type=audio/mpeg" | ConvertFrom-Json
 
 $jobId = $accepted.job_id
@@ -119,8 +121,9 @@ Result envelope is `schema_version: "1.1"`. The `lyrics` object uses the compati
     "source_start_seconds": 42.5,
     "duration_seconds": 30,
     "synchronization_offset_ms": 0,
-    "alignment_status": "word_timestamps",
+    "alignment_status": "aligned_unverified",
     "language": {"requested": null, "detected": "ne", "category": "Nepali", "category_language_mapping": "not_inferred"},
+    "original_supplied_lyrics": "म तिमीलाई माया गर्छु",
     "segments": [{
       "text": "म तिमीलाई माया गर्छु",
       "original_text": "म तिमीलाई माया गर्छु",
@@ -133,15 +136,15 @@ Result envelope is `schema_version: "1.1"`. The `lyrics` object uses the compati
     }]
   },
   "video": {"filename": "lyric_reel.mp4", "content_type": "video/mp4", "width": 720, "height": 1280, "duration_seconds": 30, "codec": "h264/aac"},
-  "background_generation": {"provider": "procedural", "fallback_used": false},
+  "background_generation": {"provider": "solid_black"},
   "warnings": []
 }
 ```
 
-The renderer and karaoke JSON use the same section-relative word timestamps. `original_*_seconds` add the source section offset exactly once. `display_text` is Romanized; `text` and `original_text` preserve recognized/source script. `confidence` is recognizer confidence where available. `alignment_confidence`, `uncertain`, and null timings expose uncertainty. No forced aligner is claimed: Whisper word timestamps can be weak on singing, and supplied lyric alignment currently grants times only to exact monotonic matches.
+For supplied lyrics, possible statuses are `aligned_unverified`, `partial_alignment`, `low_confidence`, or `unmatched`. `aligned_unverified` means each word passed configurable CTC posterior and blank-margin heuristics; it does not prove the lyric is present. Confidence is an uncalibrated acoustic posterior proxy. Weak words receive null timings, and if no word in the selected section passes, the job fails with `LYRICS_NOT_ALIGNED`. The renderer and karaoke JSON use the same section-relative word timestamps. `original_*_seconds` add the source section offset exactly once. `display_text` is Romanized for Hindi/Nepali; `text` and `original_text` preserve the supplied script. The renderer keeps the line visible through pauses and overlays a word highlight only during that word's aligned interval. Whisper timing is retained only as the legacy fallback when lyrics are not supplied.
 
 ## Errors and production mapping checklist
 
-HTTP errors include `401` auth, `413` size, `415` invalid media, `422` malformed request, `404` missing job, `409` conflict/not ready/unsafe cancellation, and `503` missing service configuration. Processing errors are returned in the job record (for example `FFMPEG_UNAVAILABLE`, `MODEL_UNAVAILABLE`, `PROCESSING_FAILED`).
+HTTP errors include `401` auth, `413` size, `415` invalid media, `422` malformed request, `404` missing job, `409` conflict/not ready/unsafe cancellation, and `503` missing service configuration. Processing errors are returned in the job record (for example `FFMPEG_UNAVAILABLE`, `MODEL_UNAVAILABLE`, `ALIGNMENT_MODEL_UNAVAILABLE`, `ALIGNMENT_MODEL_INCOMPATIBLE`, `ALIGNMENT_AUDIO_TOO_LONG`, `LYRICS_NOT_ALIGNED`, `PROCESSING_FAILED`).
 
 The VerseServer source/ZIP was not present in this workspace. Before live integration, confirm its actual request/flow identifier, category values and meanings, source-audio retrieval, trusted-lyrics fields, “in production” transition, preview page contract, rejection/requeue route, permanent video and lyric fields, polling/retry/timeouts, upload limits and artifact acknowledgement point. Do not infer these details from this proposed contract.
