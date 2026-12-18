@@ -42,8 +42,19 @@ _HINDI = {
     "है": "hai", "हूँ": "hoon", "हूं": "hoon", "मैं": "main",
     "तेरा": "tera", "तेरी": "teri", "तुम्हारा": "tumhara",
     "दिल": "dil", "मेरे": "mere", "लिए": "liye", "चाहिए": "chahiye",
+    "तुम्हें": "tumhen", "चाहता": "chahta", "चाहती": "chahti",
+    "मुझे": "mujhe", "तुम्हारा": "tumhara", "हूं": "hoon",
 }
-_TOKEN = re.compile(r"[\u0900-\u097F\u1CD0-\u1CFF\uA8E0-\uA8FF]+|[A-Za-z]+(?:'[A-Za-z]+)?|[0-9]+|[^\w\s]+|\s+", re.UNICODE)
+_NEPALI.update({"हामी": "hami", "तपाईं": "tapai", "आँखा": "ankha", "छु": "xu"})
+
+
+def _script_letter(char):
+    return "\u0900" <= char <= "\u097f" and unicodedata.category(char)[0] in "LM"
+
+
+def _language_code(language):
+    lang = str(language or "").lower().replace("_", "-").split("-")[0]
+    return {"hindi": "hi", "nepali": "ne"}.get(lang, lang)
 
 
 def _devanagari_word(word: str, language: str) -> str:
@@ -69,13 +80,16 @@ def _devanagari_word(word: str, language: str) -> str:
             elif i < len(normalized) and normalized[i] == "्":
                 i += 1
             else:
-                value += "a"
+                # Common Hindi/Nepali spellings omit the final inherent schwa.
+                if i < len(normalized) or len(normalized) == 1 or language not in {"hi", "ne"}:
+                    value += "a"
             out.append(value)
             continue
         if char in _INDEPENDENT:
             out.append(_INDEPENDENT[char])
         elif char == "ं":
-            out.append("n")
+            following = normalized[i + 1:i + 2]
+            out.append("m" if following and following in "पफबभम" else "ng" if following and following in "कखगघ" else "n")
         elif char == "ँ":
             out.append("n")
         elif char == "ः":
@@ -95,14 +109,47 @@ def _devanagari_word(word: str, language: str) -> str:
 
 def romanize_text(text: str, language: str | None) -> str:
     """Romanize Devanagari spans while leaving Latin text, spacing and punctuation intact."""
-    lang = str(language or "").lower().replace("_", "-").split("-")[0]
-    result = []
-    for token in _TOKEN.findall(str(text)):
-        if any("\u0900" <= char <= "\u097f" for char in token):
-            result.append(_devanagari_word(token, lang))
+    lang = _language_code(language)
+    text = str(text)
+    result, i = [], 0
+    while i < len(text):
+        if _script_letter(text[i]):
+            end = i + 1
+            while end < len(text) and (_script_letter(text[end]) or text[end] in "\u200c\u200d"):
+                end += 1
+            source = text[i:end]
+            converted = _devanagari_word(source.replace("\u200c", "").replace("\u200d", ""), lang)
+            # Preserve unsupported text instead of emitting a damaged mixture.
+            result.append(source if not converted or any(_script_letter(c) for c in converted) else converted)
+            i = end
         else:
-            result.append(token)
+            result.append(text[i])
+            i += 1
     return "".join(result)
+
+
+def romanize_word(text, language=None, display_text=None):
+    """Return one display token and an explicit confidence flag for a source word."""
+    source = str(text)
+    lang = _language_code(language)
+    generated = romanize_text(source, lang)
+    shown = str(display_text) if display_text is not None else generated
+    spans, current = [], ""
+    for char in source + " ":
+        if _script_letter(char) or (current and char in "\u200c\u200d"):
+            current += char
+        elif current:
+            spans.append(current)
+            current = ""
+    lexicon = _NEPALI if lang == "ne" else _HINDI if lang == "hi" else {}
+    lexical = all(unicodedata.normalize("NFC", span) in lexicon for span in spans if any(_script_letter(c) for c in span))
+    residual = any(_script_letter(c) for c in shown)
+    uncertain = bool(spans and (not lexical or residual or lang not in {"hi", "ne"}))
+    if not spans:
+        shown = source
+    if not shown.strip() or len(shown.split()) > 1:
+        shown, uncertain = source, True
+    return {"romanized_text": shown, "romanization_uncertain": uncertain}
 
 
 def romanize_segments(segments: list[dict], language: str) -> list[dict]:
@@ -112,11 +159,13 @@ def romanize_segments(segments: list[dict], language: str) -> list[dict]:
         item = dict(segment)
         item["original_text"] = str(segment.get("text", ""))
         item["display_text"] = romanize_text(item["original_text"], language)
+        item["romanized_text"] = item["display_text"]
         words = []
         for source_word in segment.get("words", []):
             word = dict(source_word)
             word["original_text"] = str(source_word.get("text", ""))
             word["display_text"] = romanize_text(word["original_text"], language)
+            word.update(romanize_word(word["original_text"], language, word["display_text"]))
             confidence = word.get("confidence")
             word["uncertain"] = confidence is not None and float(confidence) < 0.45
             words.append(word)

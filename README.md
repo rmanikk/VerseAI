@@ -8,7 +8,7 @@ The API uses authenticated `/v1` routes and a bounded local worker. SQLite persi
 
 When `lyrics` is supplied, VerseAI runs a local CTC forced aligner directly against the original script. It does not transcribe or replace those lyrics. With no explicit timestamps, the same aligned source lyrics provide candidate vocal passages, so section selection does not depend on Whisper. With timestamps, the provided range is honored. Word timing is taken from CTC frame paths; CTC posterior and blank-margin checks reject weak words and return explicit `partial_alignment`, `low_confidence`, or `unmatched` states. Even high-scoring output is marked `aligned_unverified`: the model is speech-trained, not singing-trained, and its scores are heuristics rather than calibrated proof. Unmatched words have null times.
 
-The supplied `lyrics` field preserves VerseServer's original text. For Hindi/Nepali Devanagari, provide `language: "hi"` or `"ne"`; VerseAI romanizes for display and the CTC model aligns the original Devanagari. English remains unchanged. Optional `romanized_lyrics` is a display correction only when `lyrics` is present; it must retain the same lines and word order/count. Romanized-only input remains supported for compatibility. A category is not used to guess language.
+The supplied `lyrics` field preserves VerseServer's original text. For Hindi/Nepali Devanagari, provide `language: "hi"` or `"ne"`. The CTC model aligns the original Devanagari. The Reel displays the original line with a smaller Romanized line underneath, using the same word intervals for both. English remains a single line. Optional `romanized_lyrics` supplies display spelling corrections and must retain the same lines and word order/count. Romanized-only input remains supported for compatibility. A category is not used to guess language.
 
 Nepali/Hindi display text uses an included rule-based Romanizer with common colloquial spellings; original ASR text is preserved separately. Review Romanization for dialect, names, and song-specific spellings. English tokens are retained. No lyric is sent to background image generation or invented by it.
 
@@ -18,7 +18,7 @@ FFmpeg renders a 9:16 video and derives its word highlights from the same karaok
 
 - Windows, Python 3.12 (tested environment: 3.12.10).
 - FFmpeg and FFprobe in `PATH`; the build needs `libass`, FreeType/HarfBuzz support and `libx264`.
-- A system font with Latin and Devanagari glyphs. The final displayed lyric text is Romanized; Devanagari remains in data for review.
+- A font with Latin and Devanagari glyphs for bilingual Reels. VerseAI detects common Nirmala UI and Noto Sans Devanagari installations. Set `VERSEAI_DEVANAGARI_FONT_PATH` to a TTF, OTF or TTC file if needed. [Noto Sans Devanagari](https://fonts.google.com/noto/specimen/Noto+Sans+Devanagari) is available under the SIL Open Font License.
 - Free disk space for temporary audio/video and manually installed models.
 
 Check the executable build with `ffmpeg -version` and `ffmpeg -filters | Select-String ass`. The API does not install FFmpeg.
@@ -99,6 +99,6 @@ For supplied-lyrics processing, VerseServer should send its original lyric text 
 
 - `MODEL_UNAVAILABLE`: install `requirements-transcription.txt` and manually place the configured model under `VERSEAI_MODEL_DIR`.
 - FFmpeg errors: ensure both `ffmpeg` and `ffprobe` resolve and the FFmpeg build supports ASS subtitles and H.264.
-- Devanagari font problems in source-review data are separate from the Latin display text; use a font that supports both scripts if the artwork/metadata renderer needs it.
+- `DEVANAGARI_FONT_UNAVAILABLE` means no configured font covers the lyric characters. Install a compatible font or set `VERSEAI_DEVANAGARI_FONT_PATH` and restart. FFmpeg needs libass with complex shaping support.
 - Slow processing or memory pressure: keep one worker, use CPU `int8`, use `small`, avoid local diffusion, and ensure cleanup/retention has enough disk capacity.
 - Timing offset: inspect the audio extraction and reported synchronization confidence first. Use `synchronization_offset_ms` only as a measured calibration, with positive values moving words later.

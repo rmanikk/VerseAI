@@ -235,6 +235,11 @@ class CoreTests(unittest.TestCase):
                     pipeline.process_job(payload,lambda *_:None)
 
     def test_renderer_writes_unicode_ass_and_uses_ffmpeg(self):
+        from app.services.video_generation.devanagari_font import find_devanagari_font, DevanagariFontError
+        try:
+            find_devanagari_font("नमस्ते")
+        except DevanagariFontError:
+            self.skipTest("A Devanagari font is required")
         with tempfile.TemporaryDirectory() as tmp:
             out=Path(tmp)/"out.mp4"
             karaoke={"duration_seconds":1.0,"source_start_seconds":42.5,"segments":[{"text":"नमस्ते","display_text":"namaste","start_seconds":0.1,"end_seconds":.8,"words":[{"text":"नमस्ते","display_text":"namaste","start_seconds":.1,"end_seconds":.8}]}]}
@@ -244,15 +249,17 @@ class CoreTests(unittest.TestCase):
                 renderer.render("song.wav",karaoke,out,720,1280,30)
             ass = out.with_suffix(".ass").read_text(encoding="utf-8")
             self.assertIn("namaste", ass)
-            self.assertNotIn("नमस्ते", ass)
+            self.assertIn("नमस्ते", ass)
             self.assertIn(r"\c&H00FFDC00&", ass)
             self.assertEqual(ass.count("Dialogue:"), 2)
-            self.assertIn("Dialogue: 1,0:00:00.10,0:00:00.80", ass)
+            self.assertIn("0:00:00.10,0:00:00.80,Original", ass)
+            self.assertIn("0:00:00.10,0:00:00.80,Romanized", ass)
             self.assertIn("&H00FFDC00", ass)
             self.assertIn("&H00FFFFFF", ass)
             self.assertFalse(out.with_suffix(".background.jpg").exists())
             self.assertTrue(out.exists())
             self.assertEqual(mocked.call_args.kwargs["cwd"],Path(tmp))
+            self.assertIn("shaping=complex", mocked.call_args.args[0][mocked.call_args.args[0].index("-vf") + 1])
 
     def test_renderer_uses_exact_word_intervals_and_preserves_pauses(self):
         with tempfile.TemporaryDirectory() as tmp:

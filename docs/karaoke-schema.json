@@ -36,6 +36,8 @@
         "text": {"type": "string"},
         "original_text": {"type": ["string", "null"]},
         "display_text": {"type": "string"},
+        "romanized_text": {"type": "string"},
+        "romanization_uncertain": {"type": "boolean"},
         "start_seconds": {"type": ["number", "null"], "minimum": 0},
         "end_seconds": {"type": ["number", "null"], "minimum": 0},
         "original_start_seconds": {"type": ["number", "null"], "minimum": 0},

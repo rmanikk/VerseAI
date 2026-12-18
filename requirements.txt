@@ -4,3 +4,4 @@ pydantic>=2.6,<3
 python-multipart>=0.0.9
 python-dotenv>=1.0,<2
 Pillow>=10,<12
+fonttools>=4.50,<5

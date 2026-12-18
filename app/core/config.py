@@ -69,6 +69,7 @@ class Settings:
     video_height: int = int(os.getenv("VERSEAI_VIDEO_HEIGHT", "1280"))
     video_fps: int = int(os.getenv("VERSEAI_VIDEO_FPS", "30"))
     video_font: str = os.getenv("VERSEAI_VIDEO_FONT", "Inter")
+    devanagari_font_path: Path | None = _config_path("VERSEAI_DEVANAGARI_FONT_PATH", ROOT / "fonts" / "NotoSansDevanagari.ttf") if os.getenv("VERSEAI_DEVANAGARI_FONT_PATH") else None
     background_provider: str = os.getenv("VERSEAI_BACKGROUND_PROVIDER", "procedural")
     background_model_path: Path = _config_path("VERSEAI_BACKGROUND_MODEL_PATH", ROOT/"models"/"anime-background")
     background_fallback: bool = _env_bool("VERSEAI_BACKGROUND_FALLBACK", True)

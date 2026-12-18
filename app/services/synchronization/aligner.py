@@ -31,6 +31,8 @@ def normalize_segments(segments, offset, limit, calibration_ms=None):
                 "text": str(word.get("text", "")),
                 "original_text": str(word.get("original_text", word.get("text", ""))),
                 "display_text": str(word.get("display_text", word.get("text", ""))),
+                "romanized_text": str(word.get("romanized_text", word.get("display_text", word.get("text", "")))),
+                "romanization_uncertain": bool(word.get("romanization_uncertain", False)),
                 "start_seconds": round(start, 3),
                 "end_seconds": round(end, 3),
                 "original_start_seconds": round(float(offset) + start, 3),
@@ -53,6 +55,7 @@ def normalize_segments(segments, offset, limit, calibration_ms=None):
             "text": str(seg.get("text", "")),
             "original_text": str(seg.get("original_text", seg.get("text", ""))),
             "display_text": str(seg.get("display_text", seg.get("text", ""))),
+            "romanized_text": str(seg.get("display_text", seg.get("text", ""))),
             "start_seconds": round(seg_start, 3),
             "end_seconds": round(seg_end, 3),
             "original_start_seconds": round(float(offset) + seg_start, 3),
@@ -180,7 +183,7 @@ def _monotonic_matches(reference, recognized, language):
 
 def align_reference_lyrics(recognized_segments, reference_text, language, display_text=None):
     """Map supplied lyric tokens to recognized word times, leaving misses untimed."""
-    from app.services.lyrics.romanizer import romanize_text
+    from app.services.lyrics.romanizer import romanize_text, romanize_word
 
     original_lines = str(reference_text).splitlines() or [str(reference_text)]
     original_lines = [line for line in original_lines if line.strip()]
@@ -243,6 +246,7 @@ def align_reference_lyrics(recognized_segments, reference_text, language, displa
                     "matched": True,
                     "approximate_match": global_index in approximate_indices,
                 })
+            line_words[-1].update(romanize_word(token, language, shown))
             global_index += 1
         timed = [w for w in line_words if w["matched"] and w["start_seconds"] is not None]
         start = min((w["start_seconds"] for w in timed), default=None)
@@ -251,6 +255,7 @@ def align_reference_lyrics(recognized_segments, reference_text, language, displa
             "text": line,
             "original_text": line,
             "display_text": display_line,
+            "romanized_text": display_line,
             "start_seconds": start,
             "end_seconds": end,
             "original_start_seconds": min((w["original_start_seconds"] for w in timed), default=None),

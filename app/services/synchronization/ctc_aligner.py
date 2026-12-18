@@ -152,7 +152,8 @@ def _read_audio(path):
 
 def _normalize_word(word):
     value = unicodedata.normalize("NFC", str(word)).casefold()
-    return "".join(char for char in value if char.isalnum() or char == "'")
+    # Matras, virama and nukta are part of the acoustic target in Devanagari.
+    return "".join(char for char in value if char.isalnum() or unicodedata.category(char).startswith("M") or char == "'")
 
 
 def _make_target(lyrics, vocab):
@@ -289,6 +290,7 @@ def align_audio_reference(
     probabilities. Every output remains marked as unverified against singing.
     """
     np = _numpy()
+    from app.services.lyrics.romanizer import romanize_word
     vocab = _load_vocab()
     chars, word_positions, word_texts, lines, line_indices = _make_target(lyrics, vocab)
     shown_lines = _display_lines(lines, display_text, language)
@@ -349,6 +351,7 @@ def align_audio_reference(
             "text": word,
             "original_text": word,
             "display_text": display_word,
+            **romanize_word(word, language, display_word),
             "start_seconds": start_value,
             "end_seconds": end_value,
             "original_start_seconds": original_start,
@@ -373,6 +376,7 @@ def align_audio_reference(
             "text": line,
             "original_text": line,
             "display_text": shown_line,
+            "romanized_text": shown_line,
             "start_seconds": min((word["start_seconds"] for word in timed), default=None),
             "end_seconds": max((word["end_seconds"] for word in timed), default=None),
             "original_start_seconds": min((word["original_start_seconds"] for word in timed), default=None),
