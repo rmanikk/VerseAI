@@ -192,7 +192,18 @@ def process_job(payload, progress):
                 "purpose": "supplied_lyrics_section_selection",
             }
             if not full_segments:
-                error = PipelineError("The supplied lyrics could not be confidently located in the audio.")
+                diagnostic = full_alignment_validation
+                error = PipelineError(
+                    "The supplied lyrics could not be confidently located in the audio. "
+                    f"CTC diagnostics: status={diagnostic.get('status')}, "
+                    f"matched_words={diagnostic.get('matched_words')}/"
+                    f"{diagnostic.get('reference_words')}, "
+                    f"matched_ratio={diagnostic.get('matched_ratio')}, "
+                    f"alignment_confidence={diagnostic.get('alignment_confidence')}, "
+                    f"thresholds={diagnostic.get('thresholds')}, "
+                    f"language={diagnostic.get('language')}, "
+                    f"model={diagnostic.get('model')}."
+                )
                 error.code = "LYRICS_NOT_ALIGNED"
                 raise error
         else:
