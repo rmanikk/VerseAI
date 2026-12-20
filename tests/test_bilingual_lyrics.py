@@ -60,7 +60,7 @@ class RomanizationTests(unittest.TestCase):
             logits[0, frame, token] = 10
         session = SimpleNamespace(get_inputs=lambda: [SimpleNamespace(name="x")], run=lambda *_: [logits])
         with patch.object(ctc_aligner, "_load_vocab", return_value=vocab), \
-             patch.object(ctc_aligner, "_read_audio", return_value=np.zeros((1, 16000), dtype=np.float32)), \
+             patch.object(ctc_aligner, "_iter_audio_chunks", return_value=[(np.zeros((1, 16000), dtype=np.float32), 0, None, 1.0)]), \
              patch.object(ctc_aligner, "_load_session", return_value=session):
             segments, meta = ctc_aligner.align_audio_reference("unused", text, language="ne", offset_seconds=42.5)
         words = segments[0]["words"]

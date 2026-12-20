@@ -22,6 +22,7 @@ class JobManager:
         self.stop_event = threading.Event()
         self.threads = []
         self.lock = threading.RLock()
+        self.heavy_work = threading.Lock()
 
     @contextmanager
     def db(self):
@@ -94,9 +95,12 @@ class JobManager:
     def cancel(self, job_id):
         row = self.get(job_id)
         if not row: return False, "missing"
-        if row["status"] != "QUEUED": return False, "not_queued"
-        self.update(job_id, status="CANCELLED", stage="cancelled")
-        return True, "cancelled"
+        with self.db() as db:
+            changed = db.execute(
+                "UPDATE jobs SET status='CANCELLED',stage='cancelled',updated_at=? WHERE job_id=? AND status='QUEUED'",
+                (now(), job_id),
+            ).rowcount
+        return (True, "cancelled") if changed else (False, "not_queued")
 
     def revise(self, parent_id, revision, idem):
         # Serialize revision creation with source release.
@@ -182,17 +186,39 @@ class JobManager:
             except queue.Empty:
                 if time.time()-last_cleanup>3600: self.cleanup_expired(); last_cleanup=time.time()
                 continue
-            if job_id is None: break
-            row = self.get(job_id)
-            if not row or row["status"] != "QUEUED": continue
             try:
-                self.update(job_id, status="PROCESSING", stage="audio_validation", progress=5)
-                from app.services.pipeline import process_job
-                payload=json.loads(row["payload"]); payload["job_id"]=job_id; payload["attempt"]=row["attempt"]
-                result = process_job(payload, lambda stage, progress: self.update(job_id, stage=stage, progress=progress))
-                self.update(job_id, status="COMPLETED", stage="completed", progress=100, result=result)
-            except Exception as exc:
-                self.update(job_id, status="FAILED", stage="failed", error={"code": getattr(exc, "code", "PROCESSING_FAILED"), "message": str(exc)[:1000]})
+                if job_id is None:
+                    break
+                # Keep all expensive stages serialized even if more queue workers
+                # are configured. A waiting job remains cancellable.
+                with self.heavy_work:
+                    if self.stop_event.is_set():
+                        break
+                    with self.db() as db:
+                        claimed = db.execute(
+                            "UPDATE jobs SET status='PROCESSING',stage='audio_validation',progress=5,updated_at=? "
+                            "WHERE job_id=? AND status='QUEUED'", (now(), job_id),
+                        ).rowcount
+                    if not claimed:
+                        continue
+                    row = self.get(job_id)
+                    payload = json.loads(row["payload"])
+                    payload["job_id"] = job_id
+                    payload["attempt"] = row["attempt"]
+                    try:
+                        from app.services.pipeline import process_job
+                        result = process_job(payload, lambda stage, progress: self.update(job_id, stage=stage, progress=progress))
+                        self.update(job_id, status="COMPLETED", stage="completed", progress=100, result=result)
+                    except Exception as exc:
+                        # The source is shared by revisions. Only remove this
+                        # attempt's incomplete outputs.
+                        shutil.rmtree(Path(payload["attempt_dir"]), ignore_errors=True)
+                        error = {
+                            "code": getattr(exc, "code", "PROCESSING_FAILED"), "message": str(exc)[:1000],
+                        }
+                        if getattr(exc, "processing_diagnostics", None):
+                            error["processing_diagnostics"] = exc.processing_diagnostics
+                        self.update(job_id, status="FAILED", stage="failed", error=error)
             finally:
                 self.q.task_done()
                 if time.time()-last_cleanup>3600:

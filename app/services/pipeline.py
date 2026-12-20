@@ -8,10 +8,15 @@ from pathlib import Path
 from app.core.config import settings
 from app.services.audio_analysis.analyzer import probe, loudness_windows
 from app.services.lyrics.romanizer import romanize_segments
-from app.services.lyrics.transcriber import transcribe
+from app.services.lyrics.verification import verify_reference
+from app.services.lyrics.transcriber import transcribe, transcribe_for_selection, unload_model
+from app.services.memory_monitor import StageMonitor, check_memory
 from app.services.song_selection.selector import select_section
 from app.services.synchronization.aligner import normalize_segments
-from app.services.synchronization.ctc_aligner import align_audio_reference
+from app.services.synchronization.ctc_aligner import (
+    AlignmentAudioTooLong, AlignmentModelIncompatible, AlignmentModelUnavailable,
+    align_audio_reference, unload_alignment_model,
+)
 from app.services.video_generation.renderer import render
 
 
@@ -114,7 +119,7 @@ def _section_alignment_validation(segments, full_validation):
 def _extract_canonical_clip(source, output, offset, duration):
     """Decode and trim once; all final ASR and rendering use these exact PCM samples."""
     command = [
-        settings.ffmpeg, "-y", "-v", "error", "-i", str(source),
+        settings.ffmpeg, "-y", "-v", "error", "-threads", str(max(1, settings.ffmpeg_threads)), "-i", str(source),
         "-vn", "-af", f"atrim=start={offset:.9f}:duration={duration:.9f},asetpts=PTS-STARTPTS",
         "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", str(output),
     ]
@@ -134,7 +139,57 @@ def _extract_canonical_clip(source, output, offset, duration):
         raise err from exc
 
 
+def _align(*args, **kwargs):
+    try:
+        return align_audio_reference(*args, **kwargs)
+    finally:
+        if not settings.keep_models_loaded:
+            unload_alignment_model()
+
+
+def _transcribe(*args, **kwargs):
+    try:
+        return transcribe(*args, **kwargs)
+    finally:
+        if not settings.keep_models_loaded:
+            unload_model()
+
+
+def _select_transcription(*args, **kwargs):
+    try:
+        return transcribe_for_selection(*args, **kwargs)
+    finally:
+        if not settings.keep_models_loaded:
+            unload_model()
+
+
 def process_job(payload, progress):
+    monitor = StageMonitor()
+    try:
+        with monitor:
+            check_memory()
+
+            def report(stage, percentage):
+                monitor.mark(stage)
+                if stage in {"lyrics_alignment", "transcription", "lyrics_verification", "video_rendering"}:
+                    check_memory()
+                progress(stage, percentage)
+
+            result = _process_job(payload, report)
+    except Exception as exc:
+        exc.processing_diagnostics = {
+            "memory_scope": "python_process_only_excludes_ffmpeg",
+            "stages": monitor.stages,
+        }
+        raise
+    result["processing_diagnostics"] = {
+        "memory_scope": "python_process_only_excludes_ffmpeg",
+        "stages": monitor.stages,
+    }
+    return result
+
+
+def _process_job(payload, progress):
     source = Path(payload["audio_path"])
     if not source.is_file():
         raise PipelineError("The temporary audio file is missing.")
@@ -147,13 +202,22 @@ def process_job(payload, progress):
 
     explicit = payload.get("start_seconds") is not None
     target_duration = min(60.0, float(payload.get("target_duration_seconds", 60.0)))
+    # Reject invalid selections before loading a model or decoding the song.
+    if explicit:
+        start, end = float(payload["start_seconds"]), float(payload["end_seconds"])
+        if end > full_duration:
+            raise PipelineError("Admin-selected end timestamp exceeds the audio duration.")
+        if start < 0 or end <= start:
+            raise PipelineError("Admin-selected timestamps are outside the audio duration.")
+        if end - start > target_duration + 0.001:
+            raise PipelineError("The explicit section exceeds target_duration_seconds.")
     supplied_lyrics, display_lyrics, supplied_language = _prepare_reference(payload)
     lyrics_prompt = None
     full_aligned = None
     full_alignment_validation = None
     if supplied_lyrics:
         progress("lyrics_alignment", 18)
-        full_aligned, full_alignment_validation = align_audio_reference(
+        full_aligned, full_alignment_validation = _align(
             source,
             supplied_lyrics,
             offset_seconds=0.0,
@@ -208,13 +272,14 @@ def process_job(payload, progress):
                 raise error
         else:
             progress("transcription", 20)
-            full_segments, selection_meta = transcribe(
+            full_segments, selection_meta = _select_transcription(
                 source,
+                full_duration,
+                work,
                 payload.get("transcription_model") or settings.transcription_model,
                 settings.model_dir,
                 settings.transcription_compute_type,
                 payload.get("language") or settings.language or None,
-                initial_prompt=lyrics_prompt,
             )
             if not full_segments:
                 raise PipelineError("No lyric-bearing vocal segments were recognized in the song.")
@@ -298,10 +363,22 @@ def process_job(payload, progress):
             "original_transcription": [],
             "original_supplied_lyrics": supplied_lyrics,
         }
+        recognized = None
+        verification_warning = None
+        if settings.verify_with_whisper:
+            progress("lyrics_verification", 72)
+            try:
+                recognized, _ = _transcribe(
+                    clip, payload.get("transcription_model") or settings.transcription_model,
+                    settings.model_dir, settings.transcription_compute_type, supplied_language,
+                )
+            except Exception as exc:
+                verification_warning = f"Independent transcription unavailable: {exc}"
+        karaoke["verification"] = verify_reference(aligned, recognized, verification_warning)
     else:
         progress("transcription", 60 if not explicit else 42)
 
-        segments, transcription_meta = transcribe(
+        segments, transcription_meta = _transcribe(
             clip,
             payload.get("transcription_model") or settings.transcription_model,
             settings.model_dir,
@@ -320,9 +397,28 @@ def process_job(payload, progress):
         ).lower().split("-")[0]
 
         romanized_asr = romanize_segments(segments, detected_language)
-        karaoke = normalize_segments(
-            romanized_asr, offset, duration, calibration_ms=calibration
-        )
+        karaoke = normalize_segments(romanized_asr, offset, duration, calibration_ms=calibration)
+        original_transcription = copy.deepcopy(karaoke["segments"])
+        # CTC can refine the recognized text's timings without changing its wording.
+        # If its local model is absent or incompatible, retain explicitly labelled ASR times.
+        progress("lyrics_alignment", 70)
+        alignment_warning = None
+        try:
+            reference = "\n".join(str(s.get("text", "")) for s in segments)
+            ctc_segments, ctc_meta = _align(
+                clip, reference, offset_seconds=offset, calibration_ms=calibration,
+                language=detected_language or None,
+            )
+            if ctc_meta["matched_words"] == 0:
+                alignment_warning = "CTC found no confident words; using transcription timestamps."
+            else:
+                karaoke["segments"] = ctc_segments
+                karaoke["alignment_status"] = ctc_meta["status"]
+                karaoke["alignment_confidence"] = ctc_meta["alignment_confidence"]
+                karaoke["transcription_alignment"] = ctc_meta
+                transcription_meta["word_timestamp_method"] = "ctc_forced_alignment"
+        except (AlignmentModelUnavailable, AlignmentModelIncompatible, AlignmentAudioTooLong, ValueError) as exc:
+            alignment_warning = f"CTC unavailable for transcription; using transcription timestamps: {exc}"
 
         karaoke["language"] = {
             "requested": payload.get("language") or settings.language or None,
@@ -331,21 +427,23 @@ def process_job(payload, progress):
             "category": payload.get("category"),
             "category_language_mapping": "not_inferred",
         }
-        karaoke["original_transcription"] = copy.deepcopy(karaoke["segments"])
+        karaoke["original_transcription"] = original_transcription
 
-        karaoke["alignment_confidence"] = _mean_word_confidence(
-            karaoke["segments"]
-        )
+        if "alignment_confidence" not in karaoke:
+            karaoke["alignment_confidence"] = _mean_word_confidence(karaoke["segments"])
         karaoke["supplied_lyrics_validation"] = {
             "status": "transcribed_from_audio",
-            "timings_source": "faster_whisper_word_timestamps",
+            "timings_source": transcription_meta.get("word_timestamp_method"),
+            "warning": alignment_warning,
         }
 
     karaoke["duration_seconds"] = duration
     karaoke["source_start_seconds"] = offset
     karaoke["selected_section"] = chosen
     karaoke["mood"] = payload.get("mood")
-    karaoke["background_provider"] = "solid_black"
+    background = ("black" if payload.get("background") == "solid" else
+                  payload.get("background_provider") or settings.background_provider)
+    karaoke["background_provider"] = "solid_black" if background == "black" else background
     karaoke["visual_instructions"] = payload.get("visual_instructions")
     if not supplied_lyrics:
         karaoke["language"] = {
@@ -355,7 +453,6 @@ def process_job(payload, progress):
             "category": payload.get("category"),
             "category_language_mapping": "not_inferred",
         }
-        karaoke["original_transcription"] = copy.deepcopy(karaoke["segments"])
 
     karaoke["alignment_method"] = transcription_meta.get("word_timestamp_method")
     karaoke["uncertain_word_count"] = sum(
@@ -372,7 +469,7 @@ def process_job(payload, progress):
         payload.get("height", settings.video_height),
         payload.get("fps", settings.video_fps),
         settings.video_font,
-        "black",
+        background,
     )
 
     progress("output_validation", 94)
@@ -386,6 +483,8 @@ def process_job(payload, progress):
     video.update(verified)
 
     warnings = []
+    if not supplied_lyrics and alignment_warning:
+        warnings.append(alignment_warning)
     if not explicit:
         warnings.append("Automatic passage selection uses vocal transcript continuity and loudness; it does not infer chorus labels or emotional peaks.")
     if karaoke["uncertain_word_count"]:
@@ -428,22 +527,33 @@ def _mean_word_confidence(segments):
 def probe_video(path):
     try:
         result = subprocess.run(
-            [settings.ffprobe, "-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height", "-of", "json", str(path)],
+            [settings.ffprobe, "-v", "error", "-show_entries",
+             "format=duration:stream=codec_type,width,height,duration", "-of", "json", str(path)],
             capture_output=True, text=True, timeout=30, check=True,
         )
         data = json.loads(result.stdout)
         video_stream = next(stream for stream in data["streams"] if stream["codec_type"] == "video")
-        has_audio = any(stream["codec_type"] == "audio" for stream in data["streams"])
-        if not has_audio:
+        audio_stream = next((stream for stream in data["streams"] if stream["codec_type"] == "audio"), None)
+        if audio_stream is None:
             raise ValueError("Rendered file has no audio stream.")
         width, height = int(video_stream["width"]), int(video_stream["height"])
         if height <= width or abs(width / height - 9 / 16) > 0.02:
             raise ValueError("Rendered video is not 9:16 portrait format.")
+        def stream_duration(stream):
+            value = stream.get("duration")
+            return float(value) if value not in (None, "N/A") else None
+
+        video_duration, audio_duration = stream_duration(video_stream), stream_duration(audio_stream)
+        if video_duration is not None and audio_duration is not None:
+            if abs(video_duration - audio_duration) > max(0.25, video_duration * 0.01):
+                raise ValueError("Rendered audio and video stream durations differ.")
         return {
             "duration_seconds": float(data["format"]["duration"]),
             "width": width,
             "height": height,
-            "has_audio": has_audio,
+            "has_audio": audio_stream is not None,
+            "video_stream_duration_seconds": video_duration,
+            "audio_stream_duration_seconds": audio_duration,
         }
     except Exception as exc:
         raise PipelineError("Rendered output failed FFprobe validation.") from exc

@@ -1,6 +1,12 @@
 """Local CTC forced alignment for supplied lyrics; never transcribes or rewrites them."""
 
 import re
+import logging
+import math
+import subprocess
+import tempfile
+import threading
+import time
 import unicodedata
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -14,6 +20,11 @@ FRAME_SECONDS = 0.020  # Omnilingual CTC model card: output logits are 50 Hz.
 MAX_TARGET_CHARACTERS = 5000
 _SESSION = None
 _VOCAB = None
+_SESSION_LOAD_SECONDS = None
+_SESSION_LOCK = threading.RLock()
+log = logging.getLogger(__name__)
+SAMPLE_RATE = 16000
+SAMPLES_PER_FRAME = 320
 
 
 class AlignmentModelUnavailable(RuntimeError):
@@ -83,7 +94,12 @@ def _load_vocab():
 
 
 def _load_session():
-    global _SESSION
+    with _SESSION_LOCK:
+        return _load_session_locked()
+
+
+def _load_session_locked():
+    global _SESSION, _SESSION_LOAD_SECONDS
     if _SESSION is not None:
         return _SESSION
     if not MODEL_PATH.is_file():
@@ -98,8 +114,11 @@ def _load_session():
         ) from exc
 
     options = ort.SessionOptions()
-    options.intra_op_num_threads = 2
+    options.intra_op_num_threads = max(1, settings.alignment_cpu_threads)
     options.inter_op_num_threads = 1
+    options.enable_cpu_mem_arena = False
+    options.enable_mem_pattern = False
+    started = time.monotonic()
     try:
         session = ort.InferenceSession(
             str(MODEL_PATH),
@@ -117,37 +136,123 @@ def _load_session():
             "The configured ONNX model must accept [batch, 16 kHz samples] and return CTC logits."
         )
     _SESSION = session
+    _SESSION_LOAD_SECONDS = round(time.monotonic() - started, 3)
+    log.info("CTC model loaded in %.3fs", _SESSION_LOAD_SECONDS)
     return session
 
 
-def _read_audio(path):
-    """Decode mono 16 kHz float32 audio; the model normalizes the waveform."""
-    import subprocess
+def unload_alignment_model():
+    """Drop the shared session after a job stage on memory-constrained hosts."""
+    global _SESSION
+    with _SESSION_LOCK:
+        _SESSION = None
 
+
+def _iter_audio_chunks(path):
+    """Decode to disk, then read overlapping model windows on the 50 Hz grid.
+
+    Only core frames are retained. Overlap supplies acoustic context at seams.
+    The decode limit includes one extra second solely to detect and reject
+    overlong audio, never to silently truncate an accepted recording.
+    """
     np = _numpy()
+    limit = max(1, int(settings.alignment_max_audio_seconds))
+    if not 1 <= settings.alignment_chunk_seconds <= 30 or not 1 <= settings.alignment_overlap_seconds <= 5:
+        raise ValueError("CTC chunk seconds must be 1–30 and overlap seconds must be 1–5.")
+    core_samples = max(1, int(settings.alignment_chunk_seconds)) * SAMPLE_RATE
+    overlap_samples = max(1, int(settings.alignment_overlap_seconds)) * SAMPLE_RATE
     command = [
-        settings.ffmpeg, "-v", "error", "-i", str(path),
-        "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1",
+        settings.ffmpeg, "-y", "-v", "error", "-threads", "1", "-i", str(path),
+        "-vn", "-ac", "1", "-ar", "16000", "-t", str(limit + 1),
+        "-f", "f32le",
     ]
-    try:
-        result = subprocess.run(
-            command, capture_output=True, timeout=180, check=True,
+    with tempfile.TemporaryDirectory(dir=Path(path).parent) as tmp:
+        decoded = Path(tmp) / "ctc.f32"
+        try:
+            subprocess.run(command + [str(decoded)], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.PIPE, timeout=180, check=True)
+        except FileNotFoundError as exc:
+            raise RuntimeError("FFmpeg was not found for CTC audio decoding.") from exc
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError("Could not decode audio for CTC alignment.") from exc
+        size = decoded.stat().st_size
+        if size % 4:
+            raise ValueError("Decoded audio has an incomplete sample.")
+        samples = size // 4
+        if samples > limit * SAMPLE_RATE:
+            raise AlignmentAudioTooLong(f"Audio exceeds the configured CTC alignment limit of {limit} seconds.")
+        if samples < 1600:
+            raise ValueError("Audio is too short for CTC alignment.")
+        with decoded.open("rb") as stream:
+            for core_start in range(0, samples, core_samples):
+                core_end = min(samples, core_start + core_samples)
+                left = max(0, core_start - overlap_samples)
+                right = min(samples, core_end + overlap_samples)
+                stream.seek(left * 4)
+                audio = np.fromfile(stream, dtype="<f4", count=right - left)
+                if audio.size != right - left or not np.isfinite(audio).all():
+                    raise ValueError("Decoded audio contains invalid or missing samples.")
+                first = (core_start - left) // SAMPLES_PER_FRAME
+                # Include the final partial frame only if the model emits it.
+                count = (core_end - core_start) // SAMPLES_PER_FRAME
+                yield audio.reshape(1, -1), first, first + count, samples / SAMPLE_RATE
+
+
+def _project_logits(logits, unique_ids, vocabulary_size):
+    """Keep only target/blank log probabilities, using bounded softmax blocks."""
+    np = _numpy()
+    if logits.ndim != 2 or logits.shape[1] != vocabulary_size:
+        raise AlignmentModelIncompatible(
+            f"CTC output must have shape [1, frames, {vocabulary_size}]; got {logits.shape}."
         )
-    except FileNotFoundError as exc:
-        raise RuntimeError("FFmpeg was not found for CTC audio decoding.") from exc
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-        raise RuntimeError("Could not decode audio for CTC alignment.") from exc
-    audio = np.frombuffer(result.stdout, dtype="<f4").copy()
-    max_samples = max(1, int(settings.alignment_max_audio_seconds)) * 16000
-    if audio.size > max_samples:
-        raise AlignmentAudioTooLong(
-            f"Audio exceeds the configured CTC alignment limit of {settings.alignment_max_audio_seconds} seconds."
-        )
-    if audio.size < 1600:
-        raise ValueError("Audio is too short for CTC alignment.")
-    if not np.isfinite(audio).all():
-        raise ValueError("Audio contains invalid samples.")
-    return audio.reshape(1, -1)
+    result = np.empty((logits.shape[0], len(unique_ids)), dtype=np.float32)
+    for start in range(0, len(logits), 32):
+        block = logits[start:start + 32]
+        maximum = np.max(block, axis=1, keepdims=True)
+        normalizer = maximum + np.log(np.exp(block - maximum).sum(axis=1, keepdims=True))
+        result[start:start + len(block)] = block[:, unique_ids] - normalizer
+    if not np.isfinite(result).all():
+        raise AlignmentModelIncompatible("CTC model returned non-finite scores.")
+    return result
+
+
+def _infer_emissions(path, session, target_ids, vocabulary_size):
+    np = _numpy()
+    unique_ids = list(dict.fromkeys([0, *target_ids]))
+    if any(i < 0 or i >= vocabulary_size for i in unique_ids):
+        raise AlignmentModelIncompatible("CTC target contains a token outside the model vocabulary.")
+    store, cursor, duration = None, 0, 0.0
+    for audio, first, stop, duration in _iter_audio_chunks(path):
+        if store is None:
+            capacity = max(1, math.ceil(duration / FRAME_SECONDS))
+            needed = capacity * len(unique_ids) * 4
+            if needed > max(1, settings.alignment_max_emission_mb) * 1024 * 1024:
+                raise ValueError("CTC target scores exceed the configured memory budget; align a shorter passage.")
+            store = np.empty((capacity, len(unique_ids)), dtype=np.float32)
+        try:
+            output = session.run(None, {session.get_inputs()[0].name: audio})[0]
+        except Exception as exc:
+            raise AlignmentModelIncompatible(f"CTC model inference failed: {exc}") from exc
+        if output.ndim != 3 or output.shape[0] != 1 or output.shape[2] != vocabulary_size:
+            raise AlignmentModelIncompatible(
+                f"CTC output must have shape [1, frames, {vocabulary_size}]; got {output.shape}."
+            )
+        # Convolutional front ends can omit the last one or two grid frames.
+        # Never pad or synthesize emissions for those frames.
+        if stop is not None and output.shape[1] + 2 < stop:
+            raise AlignmentModelIncompatible("CTC model frame rate does not match the configured 50 Hz timebase.")
+        if (stop is not None and output.shape[1] < stop
+                and cursor + stop - first < int(duration / FRAME_SECONDS + 1e-6)):
+            raise AlignmentModelIncompatible("CTC model omitted frames inside an audio window.")
+        projected = _project_logits(output[0, first:stop], unique_ids, vocabulary_size)
+        if cursor + len(projected) > len(store):
+            raise AlignmentModelIncompatible("CTC output exceeds the configured 50 Hz timebase.")
+        store[cursor:cursor + len(projected)] = projected
+        cursor += len(projected)
+        del output, audio
+    if store is None or not cursor:
+        raise ValueError("Audio contains no CTC frames.")
+    return store[:cursor], {v: i for i, v in enumerate(unique_ids)}, duration
 
 
 def _normalize_word(word):
@@ -189,31 +294,30 @@ def _make_target(lyrics, vocab):
 
 
 def _ctc_viterbi(logits, target_ids, blank_id=0):
-    """Find the highest-scoring monotonic CTC path for the given character sequence."""
+    """Compatibility helper for callers holding logits."""
     np = _numpy()
-    frames, vocabulary_size = logits.shape
+    unique_ids = list(dict.fromkeys([blank_id, *target_ids]))
+    vocabulary_size = logits.shape[1]
+    if any(i < 0 or i >= vocabulary_size for i in unique_ids):
+        raise AlignmentModelIncompatible("CTC target contains a token outside the model vocabulary.")
+    emissions = _project_logits(logits, unique_ids, vocabulary_size)
+    columns = {token_id: index for index, token_id in enumerate(unique_ids)}
+    return _ctc_path(emissions, columns, target_ids, blank_id), emissions, columns
+
+
+def _ctc_path(emissions, id_to_col, target_ids, blank_id=0, trace_dir=None):
+    """Find a monotonic path using compact emissions and disk-backed large traces."""
+    np = _numpy()
+    frames = emissions.shape[0]
     if not target_ids:
         raise ValueError("CTC target contains no characters.")
-    if any(token_id < 0 or token_id >= vocabulary_size for token_id in target_ids):
+    if any(token_id not in id_to_col for token_id in [blank_id, *target_ids]):
         raise AlignmentModelIncompatible("CTC target contains a token outside the model vocabulary.")
     minimum_frames = len(target_ids) + sum(
         left == right for left, right in zip(target_ids, target_ids[1:])
     )
     if frames < minimum_frames:
         raise ValueError("Audio is too short for the supplied lyric sequence.")
-
-    unique_ids = list(dict.fromkeys([blank_id, *target_ids]))
-    id_to_col = {token_id: index for index, token_id in enumerate(unique_ids)}
-    emissions = np.empty((frames, len(unique_ids)), dtype=np.float32)
-    for start in range(0, frames, 128):
-        end = min(frames, start + 128)
-        chunk = logits[start:end]
-        maximum = np.max(chunk, axis=1, keepdims=True)
-        normalizer = maximum + np.log(
-            np.exp(chunk - maximum).sum(axis=1, keepdims=True)
-        )
-        for col, token_id in enumerate(unique_ids):
-            emissions[start:end, col] = chunk[:, token_id] - normalizer[:, 0]
 
     state_ids = [blank_id]
     state_cols = [id_to_col[blank_id]]
@@ -230,29 +334,39 @@ def _ctc_viterbi(logits, target_ids, blank_id=0):
     previous = np.full(states, negative, dtype=np.float32)
     previous[0] = emissions[0, state_cols[0]]
     previous[1] = emissions[0, state_cols[1]]
-    back = np.zeros((frames, states), dtype=np.int8)
-    for frame in range(1, frames):
-        current = previous.copy()
-        better = previous[:-1] > current[1:]
-        current[1:][better] = previous[:-1][better]
-        back[frame, 1:][better] = 1
-        skip_better = can_skip & (previous[:-2] > current[2:])
-        current[2:][skip_better] = previous[:-2][skip_better]
-        back[frame, 2:][skip_better] = 2
-        current += emissions[frame, state_cols]
-        previous = current
-    final_state = states - 1
-    if states > 1 and previous[states - 2] > previous[states - 1]:
-        final_state = states - 2
-    if previous[final_state] <= negative / 2:
-        raise ValueError("No valid CTC alignment path was found.")
-    path = np.empty(frames, dtype=np.int32)
-    state = final_state
-    for frame in range(frames - 1, -1, -1):
-        path[frame] = state
-        if frame:
-            state -= int(back[frame, state])
-    return path, emissions, id_to_col
+    # Large backtracking tables live on disk. Close the mapping before deleting
+    # its directory on Windows. Each row's zero transitions must be initialized.
+    with tempfile.TemporaryDirectory(dir=trace_dir) as tmp:
+        if frames * states > 32 * 1024 * 1024:
+            back = np.memmap(Path(tmp) / "trace.i8", mode="w+", dtype=np.int8, shape=(frames, states))
+        else:
+            back = np.zeros((frames, states), dtype=np.int8)
+        try:
+            for frame in range(1, frames):
+                current = previous.copy()
+                better = previous[:-1] > current[1:]
+                current[1:][better] = previous[:-1][better]
+                back[frame, 1:][better] = 1
+                skip_better = can_skip & (previous[:-2] > current[2:])
+                current[2:][skip_better] = previous[:-2][skip_better]
+                back[frame, 2:][skip_better] = 2
+                current += emissions[frame, state_cols]
+                previous = current
+            final_state = states - 1
+            if previous[states - 2] > previous[states - 1]:
+                final_state = states - 2
+            if previous[final_state] <= negative / 2:
+                raise ValueError("No valid CTC alignment path was found.")
+            path = np.empty(frames, dtype=np.int32)
+            state = final_state
+            for frame in range(frames - 1, -1, -1):
+                path[frame] = state
+                if frame:
+                    state -= int(back[frame, state])
+            return path
+        finally:
+            if isinstance(back, np.memmap):
+                back._mmap.close()
 
 
 def _display_lines(original_lines, display_text, language):
@@ -301,21 +415,10 @@ def align_audio_reference(
     if len(display_words) != len(word_texts):
         raise ValueError("Romanized display words do not correspond one-to-one with supplied lyric words.")
 
-    audio = _read_audio(audio_path)
     session = _load_session()
-    try:
-        logits_result = session.run(
-            None, {session.get_inputs()[0].name: audio}
-        )[0]
-    except Exception as exc:
-        raise AlignmentModelIncompatible(f"CTC model inference failed: {exc}") from exc
-    if logits_result.ndim != 3 or logits_result.shape[0] != 1 or logits_result.shape[2] != len(vocab):
-        raise AlignmentModelIncompatible(
-            f"CTC output must have shape [1, frames, {len(vocab)}]; got {logits_result.shape}."
-        )
-    logits = logits_result[0]
     target_ids = [vocab[char] for char in chars]
-    path, emissions, id_to_col = _ctc_viterbi(logits, target_ids)
+    emissions, id_to_col, audio_duration = _infer_emissions(audio_path, session, target_ids, len(vocab))
+    path = _ctc_path(emissions, id_to_col, target_ids, trace_dir=Path(audio_path).parent)
     blank_col = id_to_col[0]
     min_posterior = max(0.0, min(1.0, float(settings.alignment_min_token_posterior)))
     min_margin = max(-1.0, min(1.0, float(settings.alignment_min_word_margin)))
@@ -325,7 +428,9 @@ def align_audio_reference(
         selected_frames, token_scores, margins = [], [], []
         for position in positions:
             state_index = 2 * position + 1
-            frames = np.flatnonzero(path == state_index)
+            left = int(np.searchsorted(path, state_index, side="left"))
+            right = int(np.searchsorted(path, state_index, side="right"))
+            frames = np.arange(left, right)
             if frames.size:
                 selected_frames.extend(frames.tolist())
                 token_col = id_to_col[target_ids[position]]
@@ -338,10 +443,12 @@ def align_audio_reference(
         margin = float(np.mean(margins)) if margins else -1.0
         accepted = bool(selected_frames) and posterior >= min_posterior and margin >= min_margin
         if accepted:
-            start = max(0.0, min(float(audio.shape[1]) / 16000,
+            start = max(0.0, min(audio_duration,
                                  min(selected_frames) * FRAME_SECONDS + calibration_ms / 1000.0))
-            end = max(start + 0.001, min(float(audio.shape[1]) / 16000,
-                                         (max(selected_frames) + 1) * FRAME_SECONDS + calibration_ms / 1000.0))
+            end = max(0.0, min(audio_duration,
+                               (max(selected_frames) + 1) * FRAME_SECONDS + calibration_ms / 1000.0))
+            accepted = round(end, 3) > round(start, 3)
+        if accepted:
             start_value, end_value = round(start, 3), round(end, 3)
             original_start = round(float(offset_seconds) + start, 3)
             original_end = round(float(offset_seconds) + end, 3)
@@ -414,6 +521,7 @@ def align_audio_reference(
         },
         "timings_source": "mimia_student_omnilingual_ctc_forced_alignment",
         "model": MODEL_PATH.name,
+        "model_last_load_seconds": _SESSION_LOAD_SECONDS,
         "tokenizer": TOKENS_PATH.name,
         "frame_seconds": FRAME_SECONDS,
         "language": language,

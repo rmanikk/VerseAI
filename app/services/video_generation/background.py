@@ -148,7 +148,8 @@ def _generate_procedural_background(karaoke, width, height, output_path):
 
 
 def _add_adaptive_lyric_panel(path, width, height, accent):
-    image = Image.open(path).convert("RGBA")
+    with Image.open(path) as source:
+        image = source.convert("RGBA")
     region = image.crop((int(width * .08), int(height * .48), int(width * .92), int(height * .82)))
     statistics = ImageStat.Stat(region.convert("L"))
     average_luma = statistics.mean[0]
@@ -173,6 +174,16 @@ def _add_adaptive_lyric_panel(path, width, height, accent):
         "lyric_panel_opacity": opacity,
         "readability_mode": "strong_panel" if opacity >= 102 else "soft_panel",
     }
+
+
+def _lightweight_procedural(karaoke, width, height, output_path):
+    small_width, small_height = max(64, width // 3), max(112, height // 3)
+    path, _, mood = _generate_procedural_background(karaoke, small_width, small_height, output_path)
+    readability = _add_adaptive_lyric_panel(path, small_width, small_height, PALETTES.get(mood, PALETTES["default"])[2])
+    with Image.open(path) as source:
+        image = source.resize((width, height), Image.Resampling.BICUBIC)
+    image.save(path, format="JPEG", quality=92)
+    return path, mood, readability
 
 
 def generate_background(karaoke, width, height, output_path, provider=None, visual_instructions=None):
@@ -200,17 +211,18 @@ def generate_background(karaoke, width, height, output_path, provider=None, visu
             if not settings.background_fallback:
                 raise
             fallback_reason = str(exc)[:500]
-            path, _, mood = _generate_procedural_background(styled, width, height, output_path)
+            path, mood, readability = _lightweight_procedural(styled, width, height, output_path)
             provider_used = "procedural"
     elif requested_provider == "procedural":
-        path, _, mood = _generate_procedural_background(styled, width, height, output_path)
+        path, mood, readability = _lightweight_procedural(styled, width, height, output_path)
         provider_used = "procedural"
     else:
         raise ValueError("Unsupported background provider.")
 
     accent = PALETTES.get(mood, PALETTES["default"])[2]
     accent_ass = f"&H00{accent[2]:02X}{accent[1]:02X}{accent[0]:02X}"
-    readability = _add_adaptive_lyric_panel(path, width, height, accent)
+    if provider_used == "diffusers_local":
+        readability = _add_adaptive_lyric_panel(path, width, height, accent)
     metadata = {
         "provider": provider_used,
         "requested_provider": requested_provider,

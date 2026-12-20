@@ -141,7 +141,7 @@ class CTCAlignerTests(unittest.TestCase):
 
         with (
             patch.object(ctc_aligner, "_load_vocab", return_value=vocab),
-            patch.object(ctc_aligner, "_read_audio", return_value=np.zeros((1, 16000), dtype=np.float32)),
+            patch.object(ctc_aligner, "_iter_audio_chunks", return_value=[(np.zeros((1, 16000), dtype=np.float32), 0, None, 1.0)]),
             patch.object(ctc_aligner, "_load_session", return_value=FakeSession()),
         ):
             segments, result = align_audio_reference("unused.wav", "a", language="en")
@@ -164,7 +164,7 @@ class CTCAlignerTests(unittest.TestCase):
 
         with (
             patch.object(ctc_aligner, "_load_vocab", return_value=vocab),
-            patch.object(ctc_aligner, "_read_audio", return_value=np.zeros((1, 16000), dtype=np.float32)),
+            patch.object(ctc_aligner, "_iter_audio_chunks", return_value=[(np.zeros((1, 16000), dtype=np.float32), 0, None, 1.0)]),
             patch.object(ctc_aligner, "_load_session", return_value=FakeSession()),
         ):
             segments, result = align_audio_reference(
@@ -187,7 +187,7 @@ class CTCAlignerTests(unittest.TestCase):
 
         with (
             patch.object(ctc_aligner, "_load_vocab", return_value=vocab),
-            patch.object(ctc_aligner, "_read_audio", return_value=np.zeros((1, 16000), dtype=np.float32)),
+            patch.object(ctc_aligner, "_iter_audio_chunks", return_value=[(np.zeros((1, 16000), dtype=np.float32), 0, None, 1.0)]),
             patch.object(ctc_aligner, "_load_session", return_value=FakeSession()),
         ):
             with self.assertRaisesRegex(AlignmentModelIncompatible, "output must have shape"):

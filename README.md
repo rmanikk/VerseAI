@@ -12,7 +12,7 @@ The supplied `lyrics` field preserves VerseServer's original text. For Hindi/Nep
 
 Nepali/Hindi display text uses an included rule-based Romanizer with common colloquial spellings; original ASR text is preserved separately. Review Romanization for dialect, names, and song-specific spellings. English tokens are retained. No lyric is sent to background image generation or invented by it.
 
-FFmpeg renders a 9:16 video and derives its word highlights from the same karaoke timestamps. The current job pipeline still requests a solid black background; the separate procedural/Diffusers background modules are not connected to this job path. This lyric-alignment change preserves that renderer behavior.
+FFmpeg renders a 9:16 video and derives its word highlights from the same karaoke timestamps. The pipeline uses the configured procedural background by default. Set the existing job option `background: "solid"` for black, or select an explicitly configured local provider. A failed background generation can fall back to black when enabled.
 
 ## Windows prerequisites
 
@@ -56,14 +56,14 @@ The model cards are [Mimia student aligner](https://huggingface.co/clairemcw/mim
 
 ```powershell
 python -m pip install -r requirements-transcription.txt
-python -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='Systran/faster-whisper-small', local_dir='models/small')"
+python -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='Systran/faster-whisper-tiny', local_dir='models/tiny')"
 ```
 
-The download command is an explicit setup action; API startup never downloads a model. The default `small` multilingual model and CPU `int8` setting are a starting point, not an accuracy guarantee for singing. `medium` may improve some language recognition at substantially higher memory and runtime cost; large models are not recommended on this laptop. Configure `VERSEAI_WHISPER_MODEL`, `VERSEAI_MODEL_DIR`, beam/best-of and decoding settings, then measure real songs. Automatic language detection is default; a job can provide an explicit Whisper language code. Keep concurrency at one on the stated machine.
+The download command is an explicit setup action; API startup never downloads a model. The default multilingual `tiny` model uses CPU `int8`, beam size 1 and best-of 1 to reduce memory. It may recognize singing poorly. Larger models require more memory and should be measured on your machine. Configure `VERSEAI_WHISPER_MODEL`, `VERSEAI_MODEL_DIR`, beam/best-of and decoding settings, then measure real songs. Automatic language detection is default; a job can provide an explicit Whisper language code. Keep concurrency at one on the stated machine.
 
 ### Optional local image generation
 
-The default `procedural` provider needs only core dependencies and works without a model. For local Diffusers weights, install CPU PyTorch from the [official PyTorch installation selector](https://pytorch.org/get-started/locally/) first, then:
+The default `procedural` provider needs only core dependencies and works without a model. It draws a reduced-resolution image and upscales the finished background. For local Diffusers weights, install CPU PyTorch from the [official PyTorch installation selector](https://pytorch.org/get-started/locally/) first, then:
 
 ```powershell
 python -m pip install -r requirements-image-generation.txt
@@ -87,7 +87,7 @@ python -m pip install -r requirements-dev.txt
 python -m pytest -q
 ```
 
-The automated FFmpeg render smoke test uses synthetic audio. CTC tests use synthetic logits and mocked inference; they test data handling and rejection logic, not actual speech or singing alignment quality. See [`docs/manual-test.md`](docs/manual-test.md) for a real-audio procedure.
+See [Memory and processing](docs/memory-and-processing.md) for low-memory settings, measured diagnostics, selection and verification behavior, and the benchmark procedure. The automated FFmpeg render smoke test uses synthetic audio. CTC tests use synthetic logits and mocked inference; they test data handling and rejection logic, not actual speech or singing alignment quality. See [`docs/manual-test.md`](docs/manual-test.md) for a real-audio procedure.
 
 ## API and VerseServer
 
@@ -100,5 +100,5 @@ For supplied-lyrics processing, VerseServer should send its original lyric text 
 - `MODEL_UNAVAILABLE`: install `requirements-transcription.txt` and manually place the configured model under `VERSEAI_MODEL_DIR`.
 - FFmpeg errors: ensure both `ffmpeg` and `ffprobe` resolve and the FFmpeg build supports ASS subtitles and H.264.
 - `DEVANAGARI_FONT_UNAVAILABLE` means no configured font covers the lyric characters. Install a compatible font or set `VERSEAI_DEVANAGARI_FONT_PATH` and restart. FFmpeg needs libass with complex shaping support.
-- Slow processing or memory pressure: keep one worker, use CPU `int8`, use `small`, avoid local diffusion, and ensure cleanup/retention has enough disk capacity.
+- Slow processing or memory pressure: keep one worker, use CPU `int8`, use `tiny`, avoid local diffusion, and ensure cleanup/retention has enough disk capacity.
 - Timing offset: inspect the audio extraction and reported synchronization confidence first. Use `synchronization_offset_ms` only as a measured calibration, with positive values moving words later.

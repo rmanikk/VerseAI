@@ -1,11 +1,14 @@
 import subprocess
 import shutil
 import unicodedata
+import logging
 from pathlib import Path
 
 from PIL import ImageFont
 
 from app.core.config import settings
+
+log = logging.getLogger(__name__)
 
 
 class RenderError(Exception):
@@ -266,20 +269,39 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     ass_path.write_text(header + "\n".join(rows) + "\n", encoding="utf-8")
 
     black_source = f"color=c=black:s={width}x{height}:r={fps}"
+    background_path = None
+    background_meta = {"provider": "solid_black"}
+    if background not in {"black", "solid_black", None}:
+        try:
+            from app.services.video_generation.background import generate_background
+            background_path, _, _, background_meta = generate_background(
+                karaoke, width, height, out_path.parent / "background.jpg",
+                provider=background, visual_instructions=karaoke.get("visual_instructions"),
+            )
+        except Exception as exc:
+            if not settings.background_fallback:
+                raise RenderError(f"Background generation failed: {exc}") from exc
+            log.warning("Background generation failed; using black: %s", exc)
+            background_meta = {"provider": "solid_black", "requested_provider": background,
+                               "fallback_used": True, "fallback_reason": str(exc)[:500]}
+
+    video_input = (["-loop", "1", "-framerate", str(fps), "-i", str(background_path.resolve())]
+                   if background_path else ["-f", "lavfi", "-i", black_source])
+    threads = str(max(1, settings.ffmpeg_threads))
 
     cmd = [
-        settings.ffmpeg, "-y", "-v", "error",
-        "-f", "lavfi", "-i", black_source,
-        "-i", str(audio_path),
+        settings.ffmpeg, "-y", "-v", "error", "-filter_threads", threads,
+        "-filter_complex_threads", threads, *video_input,
+        "-i", str(Path(audio_path).resolve()),
         "-t", f"{duration:.3f}",
         "-vf", f"ass={ass_path.name}:fontsdir=subtitle_fonts:shaping=complex" if font_info else f"ass={ass_path.name}",
         "-af", "asetpts=PTS-STARTPTS",
         "-map", "0:v:0", "-map", "1:a:0",
         "-frames:v", str(int(round(duration * fps))),
-        "-c:v", "libx264", "-preset", "ultrafast",
+        "-c:v", "libx264", "-preset", "ultrafast", "-threads", threads,
         "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "128k",
-        "-shortest", str(out_path),
+        "-shortest", str(out_path.resolve()),
     ]
 
     try:
@@ -289,12 +311,15 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             capture_output=True,
             text=True,
             check=True,
+            timeout=900,
         )
     except FileNotFoundError as exc:
         raise RenderError("FFmpeg was not found. Install FFmpeg and add it to PATH.") from exc
     except subprocess.CalledProcessError as exc:
         detail = (exc.stderr or "").strip()[-1200:]
         raise RenderError(f"FFmpeg rendering failed: {detail}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RenderError("FFmpeg rendering exceeded the 900-second limit.") from exc
 
     return {
         "path": str(out_path),
@@ -304,9 +329,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         "height": height,
         "duration_seconds": duration,
         "codec": "h264/aac",
-        "background_template": "solid_black",
-        "background_image": None,
-        "background_generation": {"provider": "solid_black"},
+        "background_template": background_meta["provider"],
+        "background_image": background_path.name if background_path else None,
+        "background_generation": background_meta,
         "typography": {
             "font": font_name,
             "base_size": font_size,
