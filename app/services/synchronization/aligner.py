@@ -133,7 +133,12 @@ def _monotonic_matches(reference, recognized, language):
     from app.services.lyrics.romanizer import romanize_text
 
     target = [_token_key(romanize_text(word, language)) for word in reference]
-    heard = [_token_key(word.get("display_text", word.get("text", ""))) for word in recognized]
+    # Compare recognized Hindi/Nepali words in the same Roman form
+    # used for the supplied source words.
+    heard = [
+        _token_key(romanize_text(word.get("display_text", word.get("text", "")), language))
+        for word in recognized
+    ]
     n, m = len(target), len(heard)
     if n > 3000 or m > 3000 or n * m > 2_000_000:
         raise ValueError("Lyrics are too long for safe local alignment; split them into shorter lines.")
@@ -208,7 +213,10 @@ def align_reference_lyrics(recognized_segments, reference_text, language, displa
         ref_index
         for ref_index, recognized_index in mapping.items()
         if target_keys[ref_index]
-        != _token_key(recognized_words[recognized_index].get("display_text", recognized_words[recognized_index].get("text", "")))
+        != _token_key(romanize_text(
+            recognized_words[recognized_index].get("display_text", recognized_words[recognized_index].get("text", "")),
+            language,
+        ))
     }
     matched = len(mapping)
     approximate_matches = len(approximate_indices)
@@ -238,8 +246,16 @@ def align_reference_lyrics(recognized_segments, reference_text, language, displa
                     "display_text": shown,
                     "start_seconds": source.get("start_seconds"),
                     "end_seconds": source.get("end_seconds"),
-                    "original_start_seconds": source.get("original_start_seconds"),
-                    "original_end_seconds": source.get("original_end_seconds"),
+                    "original_start_seconds": (
+                        source.get("original_start_seconds")
+                        if source.get("original_start_seconds") is not None
+                        else source.get("start_seconds")
+                    ),
+                    "original_end_seconds": (
+                        source.get("original_end_seconds")
+                        if source.get("original_end_seconds") is not None
+                        else source.get("end_seconds")
+                    ),
                     "confidence": source.get("confidence"),
                     "alignment_confidence": source.get("confidence"),
                     "uncertain": source.get("uncertain", False) or global_index in approximate_indices,

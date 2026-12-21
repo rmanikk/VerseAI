@@ -51,12 +51,12 @@ def _numpy():
 
 def _load_vocab():
     global _VOCAB
-    if _VOCAB is not None:
-        return _VOCAB
     if not TOKENS_PATH.is_file():
         raise AlignmentModelUnavailable(
             f"CTC tokenizer is missing at {TOKENS_PATH}. Follow the explicit model setup instructions."
         )
+    if _VOCAB is not None:
+        return _VOCAB
 
     vocab = {}
     token_ids = set()
