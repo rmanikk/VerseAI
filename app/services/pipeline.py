@@ -8,6 +8,7 @@ from pathlib import Path
 from app.core.config import settings
 from app.services.audio_analysis.analyzer import probe, loudness_windows
 from app.services.lyrics.romanizer import romanize_segments
+from app.services.lyrics.language import reference_language
 from app.services.lyrics.verification import verify_reference
 from app.services.lyrics.transcriber import transcribe, transcribe_for_selection, unload_model
 from app.services.memory_monitor import StageMonitor, check_memory
@@ -28,20 +29,12 @@ def _prepare_reference(payload):
     """Return source lyrics, optional display correction, and normalized language."""
     source = payload.get("lyrics") or payload.get("romanized_lyrics")
     if not source:
-        return None, None, None
-    language = str(payload.get("language") or settings.language or "").strip().lower().replace("_", "-").split("-")[0]
-    language = {"hindi": "hi", "nepali": "ne", "english": "en"}.get(language, language)
-    has_devanagari = any("\u0900" <= char <= "\u097f" for char in source)
-    if has_devanagari and language not in {"hi", "ne"}:
-        error = PipelineError(
-            "Devanagari lyrics require an explicit language='hi' or language='ne'; category is not used to guess."
-        )
-        error.code = "LYRIC_LANGUAGE_REQUIRED"
-        raise error
+        return None, None, None, None
+    language, origin = reference_language(source, payload.get("language"), settings.language)
     # Supplied original lyrics remain the CTC source.
     # Romanized lyrics are optional display text only.
     display = payload.get("romanized_lyrics") if payload.get("lyrics") else None
-    return source, display, language or None
+    return source, display, language, origin
 
 
 def _slice_aligned_segments(segments, source_start, source_end, calibration_ms):
@@ -211,7 +204,7 @@ def _process_job(payload, progress):
             raise PipelineError("Admin-selected timestamps are outside the audio duration.")
         if end - start > target_duration + 0.001:
             raise PipelineError("The explicit section exceeds target_duration_seconds.")
-    supplied_lyrics, display_lyrics, supplied_language = _prepare_reference(payload)
+    supplied_lyrics, display_lyrics, supplied_language, language_origin = _prepare_reference(payload)
     lyrics_prompt = None
     full_aligned = None
     full_alignment_validation = None
@@ -224,6 +217,7 @@ def _process_job(payload, progress):
             calibration_ms=0.0,
             language=supplied_language,
             display_text=display_lyrics,
+            supplied=True,
         )
 
     if explicit:
@@ -253,6 +247,8 @@ def _process_job(payload, progress):
             selection_meta = {
                 "engine": "ctc_forced_alignment",
                 "model": full_alignment_validation["model"],
+                "model_revision": full_alignment_validation.get("model_revision"),
+                "detected_language": supplied_language,
                 "purpose": "supplied_lyrics_section_selection",
             }
             if not full_segments:
@@ -265,8 +261,11 @@ def _process_job(payload, progress):
                     f"matched_ratio={diagnostic.get('matched_ratio')}, "
                     f"alignment_confidence={diagnostic.get('alignment_confidence')}, "
                     f"thresholds={diagnostic.get('thresholds')}, "
-                    f"language={diagnostic.get('language')}, "
-                    f"model={diagnostic.get('model')}."
+                    f"language={supplied_language or 'undetermined'} ({language_origin}), "
+                    f"coverage={diagnostic.get('training_coverage')}, "
+                    f"best_word_blank_margin={diagnostic.get('best_word_blank_margin')}, "
+                    f"median_word_posterior={diagnostic.get('median_word_posterior')}, "
+                    f"model={diagnostic.get('model')}, revision={diagnostic.get('model_revision')}."
                 )
                 error.code = "LYRICS_NOT_ALIGNED"
                 raise error
@@ -308,6 +307,7 @@ def _process_job(payload, progress):
         selection_transcription = {
             "engine": selection_meta.get("engine"),
             "model": selection_meta.get("model"),
+            "model_revision": selection_meta.get("model_revision"),
             "language": selection_meta.get("detected_language"),
             "purpose": "candidate_section_selection_only",
         }
@@ -330,7 +330,8 @@ def _process_job(payload, progress):
         validation = _section_alignment_validation(aligned, full_alignment_validation)
         if validation["matched_words"] == 0:
             error = PipelineError(
-                "No supplied lyric word passed the CTC confidence checks in the selected audio section."
+                "No supplied lyric word passed the CTC confidence checks in the selected audio section. "
+                f"model={validation['model']}, revision={validation.get('model_revision')}."
             )
             error.code = "LYRICS_NOT_ALIGNED"
             raise error
@@ -338,11 +339,14 @@ def _process_job(payload, progress):
         transcription_meta = {
             "engine": "ctc_forced_alignment",
             "model": validation["model"],
+            "model_revision": validation.get("model_revision"),
+            "experimental_fallback": validation.get("experimental_fallback", False),
             "purpose": "timestamp_original_user_supplied_lyrics",
             "word_timestamp_method": "ctc_forced_alignment",
             "selection_pass": selection_transcription,
             "detected_language": supplied_language,
-            "language_source": "explicit" if supplied_language else "not_required_for_latin_script",
+            "language_source": language_origin,
+            "training_coverage": validation.get("training_coverage"),
         }
 
         karaoke = {
@@ -355,7 +359,8 @@ def _process_job(payload, progress):
             "alignment_confidence": validation["alignment_confidence"],
             "supplied_lyrics_validation": validation,
             "language": {
-                "requested": supplied_language,
+                "requested": payload.get("language"),
+                "source": language_origin,
                 "detected": supplied_language,
                 "category": payload.get("category"),
                 "category_language_mapping": "not_inferred",
@@ -492,8 +497,10 @@ def _process_job(payload, progress):
     if supplied_lyrics:
         warnings.append(
             "VerseAI used the supplied lyrics as the text source and force-aligned their original script. "
-            "The speech-trained CTC timing confidence is heuristic and unverified for singing; review against the song before publishing."
+            "CTC timing confidence is heuristic and unverified for singing; review against the song before publishing."
         )
+        if validation.get("experimental_fallback"):
+            warnings.append("Experimental Omnilingual speech fallback used. Singing accuracy is unverified.")
         if karaoke["alignment_status"] != "aligned_unverified":
             warnings.append("Some supplied words were not confidently aligned and have no word timestamps.")
 

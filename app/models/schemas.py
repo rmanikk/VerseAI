@@ -9,7 +9,7 @@ class JobOptions(BaseModel):
     end_seconds: float | None = Field(default=None, gt=0)
     category: str | None = Field(default=None, max_length=80)
     mood: str | None = Field(default=None, max_length=32)
-    language: str | None = Field(default=None, max_length=32, description="Explicit language code; Hindi/Nepali Devanagari lyrics require hi or ne.")
+    language: str | None = Field(default=None, max_length=32, description="Optional language hint, e.g. hi or ne for Devanagari.")
     lyrics: str | None = Field(default=None, max_length=20000, description="Original lyrics supplied by VerseServer; source of truth for CTC alignment and displayed wording.")
     romanized_lyrics: str | None = Field(default=None, max_length=30000, description="Optional Romanized display correction corresponding word-for-word to lyrics; legacy Romanized-only input is also accepted.")
     transcription_model: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -29,10 +29,6 @@ class JobOptions(BaseModel):
             raise ValueError("end_seconds must be greater than start_seconds")
         if abs((self.width / self.height) - (9 / 16)) > 0.02:
             raise ValueError("width and height must use a 9:16 vertical aspect ratio")
-        if self.lyrics and any("\u0900" <= char <= "\u097f" for char in self.lyrics):
-            language = (self.language or "").lower().replace("_", "-").split("-")[0]
-            if language not in {"hi", "ne", "hindi", "nepali"}:
-                raise ValueError("Devanagari lyrics require explicit language='hi' or language='ne'.")
         return self
 
 

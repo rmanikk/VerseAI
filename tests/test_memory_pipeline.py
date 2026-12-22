@@ -212,7 +212,7 @@ class PipelineRenderTests(unittest.TestCase):
             self.assertEqual((timed["start_seconds"], timed["end_seconds"]), (.2, .6))
             self.assertEqual((timed["original_start_seconds"], timed["original_end_seconds"]), (.5, .9))
             self.assertEqual(result["lyrics"]["verification"]["status"], "unverified")
-            self.assertEqual(result["background_generation"]["provider"], "procedural")
+            self.assertEqual(result["background_generation"]["provider"], "solid_black")
             self.assertAlmostEqual(result["video"]["duration_seconds"], 1.2, delta=.25)
             ass = (root / "attempt" / "lyric_reel.ass").read_text(encoding="utf-8")
             self.assertIn("0:00:00.20,0:00:00.60", ass)

@@ -27,9 +27,8 @@ class CoreTests(unittest.TestCase):
     def test_video_output_must_be_vertical_9_by_16(self):
         with self.assertRaises(ValueError): JobOptions(width=720,height=720)
 
-    def test_devanagari_source_lyrics_require_explicit_hindi_or_nepali_language(self):
-        with self.assertRaisesRegex(ValueError, "explicit language"):
-            JobOptions(lyrics="तुमसे मुझे प्यार है")
+    def test_devanagari_source_lyrics_allow_optional_language(self):
+        self.assertIsNone(JobOptions(lyrics="तुमसे मुझे प्यार है").language)
         self.assertEqual(JobOptions(lyrics="तुमसे मुझे प्यार है", language="hi").language, "hi")
         self.assertEqual(JobOptions(lyrics="म तिमीलाई माया गर्छु", language="ne").language, "ne")
 

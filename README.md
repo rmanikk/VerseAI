@@ -36,21 +36,15 @@ Copy-Item .env.example .env
 
 Set `VERSEAI_SERVICE_TOKEN` in `.env` to a random secret of at least 32 characters, shared only with VerseServer through a secret store. Keep `.env` out of source control. Review the remaining options in `.env.example`. Do not put Backblaze credentials in VerseAI.
 
-### Optional supplied-lyrics alignment model
+### Local CTC model selection
 
-The model used by the CTC adapter is the Apache-2.0 Mimia student CTC forced-alignment model, distilled from Omnilingual ASR CTC 300M v2 and trained on FLEURS audio in 102 languages. The model card lists the 10.9 MB `student-s6-r4fix.int8.onnx` weights. The required `tokens.txt` is in the corresponding Omnilingual CTC v2 vocabulary repository. FLEURS includes Hindi and Nepali, and the vocabulary is character based, but this documents speech/language coverage rather than reliability on singing. Neither singing accuracy nor this local model's results on VerseAI audio have been validated.
+For supplied lyrics, the job worker selects the model after resolving the language hint or detecting the lyric language. All checkpoint paths below are relative to `VERSEAI_MODEL_DIR` (default `models/`). Startup and jobs never download weights.
 
-Install the optional CPU runtime and download the two exact assets explicitly:
+- English in Latin script uses [W2V-BERT Music Lyrics INT8](https://huggingface.co/redbaty/ytm-lyrics-aligner) under `benchmarks/music/5a75dac46091289a9040ac88fca5cf288ea85699/`. It requires `aligner-int8.onnx` and `vocab.json`. The explicit setup command is `python -m scripts.music_checkpoint`. Missing or invalid files fail the job.
+- Hindi, Nepali, mixed Devanagari/Latin and other non-English or undetermined supplied lyrics use experimental [Omnilingual 300M INT8](https://huggingface.co/clairemcw/omnilingual-asr-300M-ctc-v2-int8) under `benchmarks/phase-a/2f9e1a61183194f4902b340bc70cac619977dea7/`. Its speech training does not establish singing accuracy. The explicit setup command from the project root is `python -m scripts.benchmark_phase_a download` with the default model directory and the Omnilingual tokenizer installed.
+- The optional transcription timestamp pass retains the configured [Mimia student](https://huggingface.co/clairemcw/mimia-student-aligner) and Omnilingual tokenizer. `python -m scripts.install_alignment` installs those two files under `alignment/`. `VERSEAI_ALIGNMENT_MODEL_PATH` controls this legacy model. `VERSEAI_ALIGNMENT_TOKENS_PATH` controls the shared Omnilingual vocabulary.
 
-```powershell
-python -m pip install -r requirements-alignment.txt
-python -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='clairemcw/mimia-student-aligner', local_dir='models/alignment/mimia-student-aligner', allow_patterns=['student-s6-r4fix.int8.onnx'])"
-python -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='clairemcw/omnilingual-asr-300M-ctc-v2-int8', local_dir='models/alignment/omnilingual', allow_patterns=['tokens.txt'])"
-```
-
-The model card documents a 16 kHz mono waveform and a 50 Hz output frame rate with a 10,288-character vocabulary. VerseAI checks the model/tokenizer files lazily at job processing time and never downloads them at API startup. Defaults live in `models/alignment/`; override `VERSEAI_ALIGNMENT_MODEL_PATH` and `VERSEAI_ALIGNMENT_TOKENS_PATH` when needed. To contain memory use on an 8 GB development machine, the default maximum audio length is 420 seconds and a single alignment is limited to 5,000 normalized characters. If the model, vocabulary, or a required script character is absent/incompatible, supplied-lyrics jobs fail clearly; they do not silently fall back to Whisper. The thresholds `VERSEAI_ALIGNMENT_MIN_TOKEN_POSTERIOR` and `VERSEAI_ALIGNMENT_MIN_WORD_MARGIN` are conservative, uncalibrated gates and must be evaluated on permitted real songs.
-
-The model cards are [Mimia student aligner](https://huggingface.co/clairemcw/mimia-student-aligner) and [Omnilingual CTC v2 tokens/model](https://huggingface.co/clairemcw/omnilingual-asr-300M-ctc-v2-int8). Both list Apache-2.0 for their model assets.
+Install the CPU runtime with `python -m pip install -r requirements-alignment.txt`. The 420-second audio limit, 5,000-character target limit and existing posterior and blank-margin gates still apply. Review singing timing before publishing.
 
 ### Optional transcription engine and weights
 
@@ -93,7 +87,7 @@ See [Memory and processing](docs/memory-and-processing.md) for low-memory settin
 
 All `/v1` operations require `Authorization: Bearer <token>`. Submit multipart audio at `POST /v1/jobs`, poll `GET /v1/jobs/{id}`, fetch `GET /v1/jobs/{id}/result`, download `GET /v1/jobs/{id}/video`, and submit corrections with `POST /v1/jobs/{id}/revisions`. VerseServer should acknowledge temporary artifact cleanup only after storing the result and video. There are no callback or arbitrary remote URL inputs.
 
-For supplied-lyrics processing, VerseServer should send its original lyric text in the existing `lyrics` option and an explicit `language` for Devanagari (`hi` or `ne`). It may send a separate `romanized_lyrics` correction for display, which never replaces the original words used by the aligner. See [`docs/integration-contract.md`](docs/integration-contract.md), [`docs/karaoke-schema.json`](docs/karaoke-schema.json), and [`docs/examples/karaoke.json`](docs/examples/karaoke.json). VerseServer source was not available in this workspace, so its actual field meanings/category conventions still require confirmation before production integration.
+For supplied-lyrics processing, VerseServer should send its original lyric text in the existing `lyrics` option and, where known, a `language` hint (for example `hi` or `ne`). It may send a separate `romanized_lyrics` correction for display, which never replaces the original words used by the aligner. See [`docs/integration-contract.md`](docs/integration-contract.md), [`docs/karaoke-schema.json`](docs/karaoke-schema.json), and [`docs/examples/karaoke.json`](docs/examples/karaoke.json). VerseServer source was not available in this workspace, so its actual field meanings/category conventions still require confirmation before production integration.
 
 ## Troubleshooting
 

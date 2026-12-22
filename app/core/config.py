@@ -64,11 +64,11 @@ class Settings:
     uncertain_word_threshold: float = float(os.getenv("VERSEAI_UNCERTAIN_WORD_THRESHOLD", "0.45"))
     alignment_model_path: Path = _config_path(
         "VERSEAI_ALIGNMENT_MODEL_PATH",
-        ROOT / "models" / "alignment" / "mimia-student-aligner" / "student-s6-r4fix.int8.onnx",
+        model_dir / "alignment" / "mimia-student-aligner" / "student-s6-r4fix.int8.onnx",
     )
     alignment_tokens_path: Path = _config_path(
         "VERSEAI_ALIGNMENT_TOKENS_PATH",
-        ROOT / "models" / "alignment" / "omnilingual" / "tokens.txt",
+        model_dir / "alignment" / "omnilingual" / "tokens.txt",
     )
     alignment_min_token_posterior: float = float(os.getenv("VERSEAI_ALIGNMENT_MIN_TOKEN_POSTERIOR", "0.15"))
     alignment_min_word_margin: float = float(os.getenv("VERSEAI_ALIGNMENT_MIN_WORD_MARGIN", "0.02"))

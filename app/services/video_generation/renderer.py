@@ -1,14 +1,13 @@
 import subprocess
 import shutil
+import re
+import textwrap
 import unicodedata
-import logging
 from pathlib import Path
 
 from PIL import ImageFont
 
 from app.core.config import settings
-
-log = logging.getLogger(__name__)
 
 
 class RenderError(Exception):
@@ -28,6 +27,18 @@ def _safe_ass(text):
         .replace("}", "\\}")
         .replace("\n", "\\N")
     )
+
+
+def _lyric_text(text, columns):
+    # libass can balance spaces, but treats a hyphenated vocal run as
+    # one unbreakable word. Keep its punctuation and single colour event.
+    def wrap_token(match):
+        token = match.group()
+        if len(token) <= columns:
+            return token
+        return "\n".join(textwrap.wrap(token, width=columns, break_on_hyphens=True))
+
+    return _safe_ass(re.sub(r"\S+", wrap_token, text))
 
 
 def _has_devanagari(text):
@@ -64,7 +75,24 @@ def _word_layout(segment):
     return words, source, spans
 
 
-def _line_parts(words, source, spans, first, last, field, active=None):
+def _highlight(start, end):
+    """Ease only the fill colour, inside the ASS event's own time window."""
+    ms = (round(end * 100) - round(start * 100)) * 10
+    # A one-frame syllable cannot show a full ramp. Limit its contrast
+    # instead of flashing full cyan or borrowing time from another word.
+    strength = min(1.0, ms / 240)
+    peak = f"&H00FF{round(240 - 20 * strength):02X}{round(140 * (1 - strength)):02X}&"
+    edge = max(1, min(145, round(ms * .42)))
+    return (r"{\c&H00FFF8CC&"
+            rf"\t(0,{edge},1.3,\c{peak})"
+            rf"\t({ms-edge},{ms},0.8,\c&H00FFF8CC&)}}")
+
+
+def _font_size(width):
+    return max(24, min(68, round(width * 0.068)))
+
+
+def _line_parts(words, source, spans, first, last, field, active=None, highlight=None):
     """Keep the source separators and apply colour only to the selected word."""
     parts = []
     for index in range(first, last):
@@ -74,8 +102,8 @@ def _line_parts(words, source, spans, first, last, field, active=None):
         value = words[index].get(field)
         if value is None:
             value = words[index].get("display_text", words[index].get("text", ""))
-        colour = "&H00FFDC00&" if index == active else "&H00FFFFFF&"
-        parts.append(f"{{\\c{colour}}}{_safe_ass(value)}{{\\c&H00FFFFFF&}}")
+        tag = (highlight or r"{\c&H00FFDC00&}") if index == active else r"{\c&H00FFFFFF&}"
+        parts.append(tag + _safe_ass(value) + r"{\c&H00FFFFFF&}")
     if last == len(words) and last:
         parts.append(_safe_ass(source[spans[last - 1][1]:]))
     return "".join(parts)
@@ -94,7 +122,7 @@ def _plain_line(words, source, spans, first, last, field):
     return "".join(parts)
 
 
-def _bilingual_rows(segment, duration, width, height, font_info):
+def _bilingual_rows(segment, duration, width, height, font_info, *, smooth=False):
     segment_only = not segment.get("words")
     if segment_only:
         from app.services.lyrics.romanizer import romanize_word
@@ -107,56 +135,46 @@ def _bilingual_rows(segment, duration, width, height, font_info):
     if not words:
         return []
     path, face = str(font_info["path"]), font_info["index"]
-    size = max(24, min(64, int(width * .075)))
+    size = _font_size(width)
     max_width = width * .76
-    while True:
-        primary = ImageFont.truetype(path, size, index=face)
-        secondary = ImageFont.truetype(path, max(12, round(size * .63)), index=face)
-        if all(primary.getlength(str(w.get("text", ""))) <= max_width and
-               secondary.getlength(str(w.get("romanized_text") or w.get("display_text") or w.get("text", ""))) <= max_width
-               for w in words):
-            break
-        if size <= 16:
-            raise RenderError("A lyric word is too wide to fit the video frame.")
-        size -= 2
-    roman_size = max(12, round(size * .63))
+    face_font = ImageFont.truetype(path, size, index=face)
     groups, first = [], 0
+
+    def fits(begin, end):
+        return all(face_font.getlength(_plain_line(words, source, spans, begin, end, field)) <= max_width
+                   for field in ("text", "romanized_text"))
+
     for end in range(1, len(words) + 1):
-        fits = (primary.getlength(_plain_line(words, source, spans, first, end, "text")) <= max_width and
-                secondary.getlength(_plain_line(words, source, spans, first, end, "romanized_text")) <= max_width)
-        if not fits and end - 1 > first:
-            groups.append((first, end - 1))
-            first = end - 1
+        if not fits(first, end):
+            if end - 1 > first:
+                groups.append((first, end - 1))
+                first = end - 1
+            if not fits(first, end):
+                raise RenderError("A lyric word is too wide to fit the video frame.")
     groups.append((first, len(words)))
+    # Keep both scripts on screen together, including untimed words.
+    if 2 * len(groups) * size > height * .76:
+        raise RenderError("Bilingual lyrics exceed the safe frame height.")
+    timed = [(i, float(w["start_seconds"]), min(duration, float(w["end_seconds"])))
+             for i, w in enumerate(words) if _timed_word(w) and float(w["start_seconds"]) < duration]
+    if segment_only:
+        start, end = segment.get("start_seconds"), segment.get("end_seconds")
+        if start is None or end is None or min(duration, float(end)) <= max(0., float(start)):
+            return []
+        boundaries = [max(0., float(start)), min(duration, float(end))]
+    else:
+        boundaries = sorted({t for _, start, end in timed for t in (start, end)})
     rows = []
-    for first, last in groups:
-        timed = []
-        for index in range(first, last):
-            word = words[index]
-            start, end = word.get("start_seconds"), word.get("end_seconds")
-            if not _timed_word(word):
-                continue
-            start, end = max(0., float(start)), min(duration, float(end))
-            if end > start:
-                timed.append((index, start, end))
-        if segment_only:
-            start, end = segment.get("start_seconds"), segment.get("end_seconds")
-            if start is None or end is None or min(duration, float(end)) <= max(0., float(start)):
-                continue
-            boundaries = [max(0., float(start)), min(duration, float(end))]
-        else:
-            if not timed:
-                continue
-            boundaries = sorted({t for _, start, end in timed for t in (start, end)})
-        for start, end in zip(boundaries, boundaries[1:]):
-            if _ass_time(start) == _ass_time(end):
-                continue
-            active = next((i for i, a, b in reversed(timed) if a <= start < b), None)
-            for field, style, y, fontsize in (("text", "Original", int(height*.5 - size*.48), size),
-                    ("romanized_text", "Romanized", int(height*.5 + size*.68), roman_size)):
-                line = _line_parts(words, source, spans, first, last, field, active)
-                tags = f"{{\\an5\\q2\\pos({width//2},{y})\\fs{fontsize}}}"
-                rows.append(f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},{style},,0,0,0,,{tags}{line}")
+    for start, end in zip(boundaries, boundaries[1:]):
+        if _ass_time(start) == _ass_time(end):
+            continue
+        active = next((i for i, a, b in reversed(timed) if a <= start < b), None)
+        for field, style, anchor in (("text", "Original", 2), ("romanized_text", "Romanized", 8)):
+            line = r"\N".join(_line_parts(words, source, spans, first, last, field, active,
+                                          _highlight(start, end) if smooth else None)
+                               for first, last in groups)
+            tags = f"{{\\an{anchor}\\q2\\pos({width//2},{height//2})}}"
+            rows.append(f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},{style},,0,0,0,,{tags}{line}")
     return rows
 
 
@@ -182,9 +200,13 @@ def render(audio_path, karaoke, out_path, width, height, fps, font="", backgroun
             shutil.copyfile(font_info["path"], target)
 
     font_name = (font.strip() or "DejaVu Sans").replace(",", " ").replace("\n", " ")
-    font_size = max(34, min(52, int(width * 0.068)))
+    if font_info:
+        font_name = font_info["family"].replace(",", " ")
+    font_size = _font_size(width)
     margin_x = int(width * 0.12)
     margin_y = int(height * 0.12)
+    # Reserve room for bold glyphs when breaking unusually long tokens.
+    columns = int((width - 2 * margin_x) / (font_size * .70))
 
     header = f"""[Script Info]
 ScriptType: v4.00+
@@ -201,18 +223,17 @@ Style: Main,{font_name},{font_size},&H00FFDC00,&H00FFFFFF,&H00000000,&H00000000,
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     if font_info:
-        family = font_info["family"].replace(",", " ").replace("\n", " ")
-        styles = "\n".join(f"Style: {name},{family},{font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,1,2,1,5,{margin_x},{margin_x},{margin_y},1"
+        main = next(line for line in header.splitlines() if line.startswith("Style: Main,"))
+        styles = "\n".join(main.replace("Style: Main,", f"Style: {name},", 1)
                            for name in ("Original", "Romanized"))
         header = header.replace("[Events]", styles + "\n\n[Events]")
 
     rows = []
-    accent = "&H00FFDC00&"  # ASS stores colours as AABBGGRR; RGB display accent is #00DCFF.
     white = "&H00FFFFFF&"
 
     for seg in karaoke.get("segments", []):
         if _has_devanagari(seg.get("original_text") or seg.get("text", "")):
-            rows.extend(_bilingual_rows(seg, duration, width, height, font_info))
+            rows.extend(_bilingual_rows(seg, duration, width, height, font_info, smooth=True))
             continue
         words = seg.get("words", [])
         timed_words = [
@@ -222,43 +243,36 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         display_line = str(seg.get("original_text") or seg.get("text") or seg.get("display_text", "")).strip()
         if not display_line:
             continue
+        # All lines inherit the same video-wide style. libass balances
+        # whole words within the horizontal margins at the final font size.
+        style = f"{{\\an5\\q0\\c{white}}}"
         if timed_words:
-            line_start = max(0.0, min(float(word["start_seconds"]) for word in timed_words))
-            line_end = min(duration, max(float(word["end_seconds"]) for word in timed_words))
-            if line_end <= line_start:
-                continue
-
-            # The base line remains visible across pauses. Highlight overlays use
-            # each accepted word's actual start/end, so a held word is not extended
-            # through the following silence and uncertain words receive no timing.
-            base = f"{{\\an5\\q0\\c{white}\\fad(60,90)}}{_safe_ass(display_line)}"
-            rows.append(
-                f"Dialogue: 0,{_ass_time(line_start)},{_ass_time(line_end)},Main,,0,0,0,,{base}"
-            )
-            display_words = [word for word in words]
-            for word_index, word in enumerate(display_words):
-                if not _timed_word(word):
+            # One visible line at a time. Reuse the same punctuation and
+            # whitespace during pauses, so word changes cannot shift wrapping.
+            words, source, spans = _word_layout({**seg, "original_text": display_line})
+            timed = [(i, float(w["start_seconds"]), min(duration, float(w["end_seconds"])))
+                     for i, w in enumerate(words) if _timed_word(w) and float(w["start_seconds"]) < duration]
+            boundaries = sorted({t for _, a, b in timed for t in (a, b)})
+            for start, end in zip(boundaries, boundaries[1:]):
+                if _ass_time(start) == _ass_time(end):
                     continue
-                word_start = max(0.0, min(duration, float(word["start_seconds"])))
-                word_end = max(word_start, min(duration, float(word["end_seconds"])))
-                if word_end <= word_start:
-                    continue
-                parts = []
-                for index, part in enumerate(display_words):
-                    part_text = _safe_ass(part.get("original_text") or part.get("text", ""))
-                    color = accent if index == word_index else white
-                    parts.append(f"{{\\c{color}}}{part_text}{{\\c{white}}}")
-                active = f"{{\\an5\\q0\\fad(0,0)}}{' '.join(parts)}"
-                rows.append(
-                    f"Dialogue: 1,{_ass_time(word_start)},{_ass_time(word_end)},Main,,0,0,0,,{active}"
-                )
+                active = next((i for i, a, b in reversed(timed) if a <= start < b), None)
+                if active is None:
+                    line = _lyric_text(source, columns)
+                else:
+                    begin, stop = spans[active]
+                    line = (_lyric_text(source[:begin], columns) + _highlight(start, end)
+                            + _lyric_text(source[begin:stop], columns) + r"{\c&H00FFFFFF&}"
+                            + _lyric_text(source[stop:], columns))
+                rows.append(f"Dialogue: {int(active is not None)},{_ass_time(start)},"
+                            f"{_ass_time(end)},Main,,0,0,0,,{style}{line}")
             continue
 
         # Legacy segment-only timing remains supported for older result payloads.
         start, end = seg.get("start_seconds"), seg.get("end_seconds")
         if start is None or end is None or float(end) <= float(start):
             continue
-        text = f"{{\\an5\\q0\\c{white}\\fad(60,90)}}{_safe_ass(display_line)}"
+        text = style + _lyric_text(display_line, columns)
         rows.append(
             f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Main,,0,0,0,,{text}"
         )
@@ -269,32 +283,21 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     ass_path.write_text(header + "\n".join(rows) + "\n", encoding="utf-8")
 
     black_source = f"color=c=black:s={width}x{height}:r={fps}"
-    background_path = None
-    background_meta = {"provider": "solid_black"}
-    if background not in {"black", "solid_black", None}:
-        try:
-            from app.services.video_generation.background import generate_background
-            background_path, _, _, background_meta = generate_background(
-                karaoke, width, height, out_path.parent / "background.jpg",
-                provider=background, visual_instructions=karaoke.get("visual_instructions"),
-            )
-        except Exception as exc:
-            if not settings.background_fallback:
-                raise RenderError(f"Background generation failed: {exc}") from exc
-            log.warning("Background generation failed; using black: %s", exc)
-            background_meta = {"provider": "solid_black", "requested_provider": background,
-                               "fallback_used": True, "fallback_reason": str(exc)[:500]}
-
-    video_input = (["-loop", "1", "-framerate", str(fps), "-i", str(background_path.resolve())]
-                   if background_path else ["-f", "lavfi", "-i", black_source])
+    # Keep the background argument for compatibility with existing callers.
+    video_input = ["-f", "lavfi", "-i", black_source]
     threads = str(max(1, settings.ffmpeg_threads))
+    # Use decimal sub-millisecond ticks while sampling libass. Fractional frame
+    # time bases can truncate an exact cue onset to the previous millisecond.
+    subtitles = f"ass={ass_path.name}"
+    if font_info:
+        subtitles += ":fontsdir=subtitle_fonts:shaping=complex"
 
     cmd = [
         settings.ffmpeg, "-y", "-v", "error", "-filter_threads", threads,
         "-filter_complex_threads", threads, *video_input,
         "-i", str(Path(audio_path).resolve()),
         "-t", f"{duration:.3f}",
-        "-vf", f"ass={ass_path.name}:fontsdir=subtitle_fonts:shaping=complex" if font_info else f"ass={ass_path.name}",
+        "-vf", f"settb=1/10000,{subtitles},settb=1/{fps}",
         "-af", "asetpts=PTS-STARTPTS",
         "-map", "0:v:0", "-map", "1:a:0",
         "-frames:v", str(int(round(duration * fps))),
@@ -329,9 +332,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         "height": height,
         "duration_seconds": duration,
         "codec": "h264/aac",
-        "background_template": background_meta["provider"],
-        "background_image": background_path.name if background_path else None,
-        "background_generation": background_meta,
+        "background_template": "solid_black",
+        "background_image": None,
+        "background_generation": {"provider": "solid_black"},
         "typography": {
             "font": font_name,
             "base_size": font_size,

@@ -1,5 +1,6 @@
 """Local CTC forced alignment for supplied lyrics; never transcribes or rewrites them."""
 
+import hashlib
 import re
 import logging
 import math
@@ -12,6 +13,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 
 from app.core.config import settings
+from app.services.synchronization import music
 
 
 MODEL_PATH = settings.alignment_model_path
@@ -19,6 +21,7 @@ TOKENS_PATH = settings.alignment_tokens_path
 FRAME_SECONDS = 0.020  # Omnilingual CTC model card: output logits are 50 Hz.
 MAX_TARGET_CHARACTERS = 5000
 _SESSION = None
+_SESSION_KEY = None
 _VOCAB = None
 _SESSION_LOAD_SECONDS = None
 _SESSION_LOCK = threading.RLock()
@@ -49,11 +52,27 @@ def _numpy():
     return np
 
 
+def _missing_asset(label, path):
+    return (
+        f"CTC {label} is missing at {path}. Expected directory: {path.parent}. "
+        "Run python -m scripts.install_alignment from the VerseAI project root (see README.md)."
+    )
+
+
+def check_alignment_assets():
+    for path in (music.ROOT / music.MODEL, music.ROOT / "vocab.json", music.OMNI_PATH):
+        if not path.is_file():
+            log.warning("Missing supplied-lyrics asset %s. See README.md for model setup.", path)
+    for label, path in (("tokenizer", TOKENS_PATH), ("alignment model", MODEL_PATH)):
+        if not path.is_file():
+            log.warning("%s", _missing_asset(label, path))
+
+
 def _load_vocab():
     global _VOCAB
     if not TOKENS_PATH.is_file():
         raise AlignmentModelUnavailable(
-            f"CTC tokenizer is missing at {TOKENS_PATH}. Follow the explicit model setup instructions."
+            _missing_asset("tokenizer", TOKENS_PATH)
         )
     if _VOCAB is not None:
         return _VOCAB
@@ -93,19 +112,36 @@ def _load_vocab():
     return vocab
 
 
-def _load_session():
+def _checkpoint(route):
+    if route == "music":
+        return music.ROOT / music.MODEL, music.REV, music.HASHES[music.MODEL]
+    if route == "omni":
+        return music.OMNI_PATH, music.OMNI_REV, music.OMNI_HASH
+    if route == "legacy":
+        return MODEL_PATH, None, None
+    raise ValueError(f"Unknown alignment route {route!r}")
+
+
+def _load_session(route="legacy"):
     with _SESSION_LOCK:
-        return _load_session_locked()
+        return _load_session_locked(route)
 
 
-def _load_session_locked():
-    global _SESSION, _SESSION_LOAD_SECONDS
-    if _SESSION is not None:
+def _load_session_locked(route):
+    global _SESSION, _SESSION_KEY, _SESSION_LOAD_SECONDS
+    path, revision, digest = _checkpoint(route)
+    key = (route, path, revision)
+    if _SESSION is not None and _SESSION_KEY == key:
         return _SESSION
-    if not MODEL_PATH.is_file():
-        raise AlignmentModelUnavailable(
-            f"CTC alignment model is missing at {MODEL_PATH}. Download the documented Mimia student model explicitly."
-        )
+    _SESSION = _SESSION_KEY = None
+    if not path.is_file():
+        if digest:
+            raise AlignmentModelUnavailable(f"Missing {route} checkpoint {path}. See README.md for model setup.")
+        raise AlignmentModelUnavailable(_missing_asset("alignment model", path))
+    if digest:
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                raise AlignmentModelIncompatible(f"SHA-256 mismatch for {path}")
     try:
         import onnxruntime as ort
     except ImportError as exc:
@@ -114,14 +150,14 @@ def _load_session_locked():
         ) from exc
 
     options = ort.SessionOptions()
-    options.intra_op_num_threads = max(1, settings.alignment_cpu_threads)
+    options.intra_op_num_threads = 4 if route == "music" else max(1, settings.alignment_cpu_threads)
     options.inter_op_num_threads = 1
-    options.enable_cpu_mem_arena = False
-    options.enable_mem_pattern = False
+    options.enable_cpu_mem_arena = route == "music"
+    options.enable_mem_pattern = route == "music"
     started = time.monotonic()
     try:
         session = ort.InferenceSession(
-            str(MODEL_PATH),
+            str(path),
             sess_options=options,
             providers=["CPUExecutionProvider"],
         )
@@ -129,23 +165,29 @@ def _load_session_locked():
         outputs = session.get_outputs()
     except Exception as exc:
         raise AlignmentModelIncompatible(
-            f"Could not load the configured ONNX alignment model at {MODEL_PATH}: {exc}"
+            f"Could not load the configured ONNX alignment model at {path}: {exc}"
         ) from exc
-    if not inputs or not outputs or len(inputs[0].shape) != 2:
+    if route == "music":
+        if ([(i.name, i.type) for i in inputs] != [("features", "tensor(float)"), ("attention_mask", "tensor(int64)")]
+                or inputs[0].shape[-1] != 160 or not outputs or outputs[0].shape[-1] != 921):
+            raise AlignmentModelIncompatible(f"Invalid W2V-BERT graph contract at {path}")
+    elif not inputs or not outputs or len(inputs[0].shape) != 2:
         raise AlignmentModelIncompatible(
             "The configured ONNX model must accept [batch, 16 kHz samples] and return CTC logits."
         )
     _SESSION = session
+    _SESSION_KEY = key
     _SESSION_LOAD_SECONDS = round(time.monotonic() - started, 3)
-    log.info("CTC model loaded in %.3fs", _SESSION_LOAD_SECONDS)
+    log.info("CTC model %s revision=%s loaded in %.3fs", path, revision, _SESSION_LOAD_SECONDS)
     return session
 
 
 def unload_alignment_model():
     """Drop the shared session after a job stage on memory-constrained hosts."""
-    global _SESSION
+    global _SESSION, _SESSION_KEY
     with _SESSION_LOCK:
         _SESSION = None
+        _SESSION_KEY = None
 
 
 def _iter_audio_chunks(path):
@@ -216,7 +258,7 @@ def _project_logits(logits, unique_ids, vocabulary_size):
     return result
 
 
-def _infer_emissions(path, session, target_ids, vocabulary_size):
+def _infer_emissions(path, session, target_ids, vocabulary_size, route="legacy"):
     np = _numpy()
     unique_ids = list(dict.fromkeys([0, *target_ids]))
     if any(i < 0 or i >= vocabulary_size for i in unique_ids):
@@ -230,9 +272,16 @@ def _infer_emissions(path, session, target_ids, vocabulary_size):
                 raise ValueError("CTC target scores exceed the configured memory budget; align a shorter passage.")
             store = np.empty((capacity, len(unique_ids)), dtype=np.float32)
         try:
-            output = session.run(None, {session.get_inputs()[0].name: audio})[0]
+            if route == "music":
+                features = music.features(audio)
+                feed = {"features": features, "attention_mask": np.ones(features.shape[:2], np.int64)}
+            else:
+                if route == "omni":
+                    audio = (audio - audio.mean()) / max(float(audio.std()), 1e-7)
+                feed = {session.get_inputs()[0].name: audio}
+            output = session.run(None, feed)[0]
         except Exception as exc:
-            raise AlignmentModelIncompatible(f"CTC model inference failed: {exc}") from exc
+            raise AlignmentModelIncompatible(f"CTC inference failed for {_checkpoint(route)[0]}: {exc}") from exc
         if output.ndim != 3 or output.shape[0] != 1 or output.shape[2] != vocabulary_size:
             raise AlignmentModelIncompatible(
                 f"CTC output must have shape [1, frames, {vocabulary_size}]; got {output.shape}."
@@ -256,12 +305,12 @@ def _infer_emissions(path, session, target_ids, vocabulary_size):
 
 
 def _normalize_word(word):
-    value = unicodedata.normalize("NFC", str(word)).casefold()
+    value = unicodedata.normalize("NFC", str(word).replace("\u2019", "'").lower())
     # Matras, virama and nukta are part of the acoustic target in Devanagari.
     return "".join(char for char in value if char.isalnum() or unicodedata.category(char).startswith("M") or char == "'")
 
 
-def _make_target(lyrics, vocab):
+def _make_target(lyrics, vocab, route="legacy"):
     """Encode the supplied source script; words and line boundaries are retained."""
     lines = [line for line in str(lyrics).splitlines() if line.strip()]
     if not lines:
@@ -270,17 +319,20 @@ def _make_target(lyrics, vocab):
     for line in lines:
         current_line = []
         for word in re.findall(r"\S+", line):
-            normalized = _normalize_word(word)
+            normalized = music.normalize(word) if route == "music" else _normalize_word(word)
             if not normalized:
                 continue
             word_index = len(word_texts)
             positions = []
-            if chars:
+            if route == "music":
+                chars.append("|")
+            elif chars:
                 chars.append(" ")
             for char in normalized:
                 if char not in vocab:
                     raise AlignmentModelIncompatible(
-                        f"The installed CTC tokenizer does not support supplied character {char!r}; no alignment was attempted."
+                        f"The CTC tokenizer does not support supplied character {char!r} (U+{ord(char):04X}, "
+                        f"{unicodedata.name(char, 'unknown')}). Check the source script and model coverage."
                     )
                 positions.append(len(chars))
                 chars.append(char)
@@ -288,6 +340,8 @@ def _make_target(lyrics, vocab):
             word_texts.append(word)
             current_line.append(word_index)
         line_word_indices.append(current_line)
+    if chars and route == "music":
+        chars.append("|")
     if not chars or len(chars) > MAX_TARGET_CHARACTERS:
         raise ValueError(f"Lyrics are empty or exceed the {MAX_TARGET_CHARACTERS}-character alignment limit.")
     return chars, word_positions, word_texts, lines, line_word_indices
@@ -396,7 +450,7 @@ def _display_lines(original_lines, display_text, language):
 
 def align_audio_reference(
     audio_path, lyrics, offset_seconds=0.0, calibration_ms=0.0,
-    language=None, display_text=None,
+    language=None, display_text=None, supplied=False,
 ):
     """Force-align supplied source-script words and retain separate display spelling.
 
@@ -405,19 +459,35 @@ def align_audio_reference(
     """
     np = _numpy()
     from app.services.lyrics.romanizer import romanize_word
-    vocab = _load_vocab()
-    chars, word_positions, word_texts, lines, line_indices = _make_target(lyrics, vocab)
+    route, mixed = music.select(lyrics, language) if supplied else ("legacy", False)
+    checkpoint, revision, digest = _checkpoint(route)
+    tokenizer = music.ROOT / "vocab.json" if route == "music" else TOKENS_PATH
+    if route == "music":
+        try:
+            vocab = music.load_vocab()
+        except OSError as exc:
+            raise AlignmentModelUnavailable(f"Cannot read W2V-BERT vocabulary at {tokenizer}: {exc}") from exc
+        except (KeyError, ValueError, TypeError) as exc:
+            raise AlignmentModelIncompatible(f"Invalid W2V-BERT vocabulary at {tokenizer}: {exc}") from exc
+    else:
+        vocab = _load_vocab()
+        if route == "omni":
+            data = tokenizer.read_bytes()
+            oid = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+            if oid != "79e577f84739d13de8d1f128aa2a16d0a842b9c7":
+                raise AlignmentModelIncompatible(f"Omnilingual tokenizer mismatch at {tokenizer}")
+    chars, word_positions, word_texts, lines, line_indices = _make_target(lyrics, vocab, route)
     shown_lines = _display_lines(lines, display_text, language)
     display_words = [
         word for line in shown_lines for word in re.findall(r"\S+", line)
-        if _normalize_word(word)
+        if (music.normalize(word) if route == "music" else _normalize_word(word))
     ]
     if len(display_words) != len(word_texts):
         raise ValueError("Romanized display words do not correspond one-to-one with supplied lyric words.")
 
-    session = _load_session()
+    session = _load_session(route)
     target_ids = [vocab[char] for char in chars]
-    emissions, id_to_col, audio_duration = _infer_emissions(audio_path, session, target_ids, len(vocab))
+    emissions, id_to_col, audio_duration = _infer_emissions(audio_path, session, target_ids, len(vocab), route)
     path = _ctc_path(emissions, id_to_col, target_ids, trace_dir=Path(audio_path).parent)
     blank_col = id_to_col[0]
     min_posterior = max(0.0, min(1.0, float(settings.alignment_min_token_posterior)))
@@ -519,12 +589,27 @@ def align_audio_reference(
             "minimum_mean_token_posterior": min_posterior,
             "minimum_mean_token_blank_margin": min_margin,
         },
-        "timings_source": "mimia_student_omnilingual_ctc_forced_alignment",
-        "model": MODEL_PATH.name,
+        "timings_source": {
+            "music": "w2v_bert_music_ctc_forced_alignment",
+            "omni": "omnilingual_300m_ctc_forced_alignment",
+            "legacy": "configured_waveform_ctc_forced_alignment",
+        }[route],
+        "best_word_blank_margin": max(w["ctc_token_blank_margin_mean"] for w in words),
+        "median_word_posterior": round(float(np.median([w["ctc_token_posterior_mean"] for w in words])), 4),
+        "model": checkpoint.name,
+        "model_revision": revision,
+        "model_sha256": digest,
+        "experimental_fallback": route == "omni",
+        "mixed_scripts": mixed,
+        "training_coverage": {"music": "music_lyrics_ctc", "omni": "experimental_speech", "legacy": "unverified"}[route],
         "model_last_load_seconds": _SESSION_LOAD_SECONDS,
-        "tokenizer": TOKENS_PATH.name,
+        "tokenizer": tokenizer.name,
         "frame_seconds": FRAME_SECONDS,
         "language": language,
-        "language_support_basis": "Mimia model card states FLEURS 102-language training; Hindi and Nepali are included in FLEURS.",
+        "language_support_basis": {
+            "music": "W2V-BERT Music Lyrics CTC, English Latin-script lyrics.",
+            "omni": "Experimental Omnilingual speech fallback. Singing accuracy is unverified.",
+            "legacy": "Configured waveform CTC model for transcription timing.",
+        }[route],
         "synchronization_offset_ms": float(calibration_ms),
     }

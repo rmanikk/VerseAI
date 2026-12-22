@@ -5,10 +5,12 @@ from fastapi import FastAPI
 from app.api.routes import router
 from app.core.middleware import ServiceBoundaryMiddleware
 from app.services.jobs.manager import manager
+from app.services.synchronization.ctc_aligner import check_alignment_assets
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    check_alignment_assets()
     manager.start()
     yield
     manager.stop()

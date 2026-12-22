@@ -1,6 +1,7 @@
 # Optional local forced alignment for VerseAI's supplied-lyrics path.
 numpy>=1.26,<3
 onnxruntime>=1.17,<2
+langdetect==1.0.9
 
 # Only needed for the explicit model-download commands in the README.
 huggingface-hub>=0.23,<2
