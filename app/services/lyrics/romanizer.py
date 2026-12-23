@@ -30,6 +30,9 @@ _MATRAS = {
     "ौ": "au", "ॅ": "e", "ॉ": "o",
 }
 _NEPALI = {
+    "तिमीसँग": "timisanga", "बिताएका": "bitaeka", "पलहरू": "palharu",
+    "घामसँग": "ghamsanga", "जुनसँग": "junsanga", "बतासमा": "batasma",
+    "बादलमाथि": "badalmathi", "अपूर्णता": "apurnata", "नभए": "nabhaye",
     "म": "ma", "तिमी": "timi", "तिमीलाई": "timilai", "माया": "maya",
     "गर्छु": "garxu", "गर्छ": "garcha", "गर्छौ": "garchhau",
     "छु": "xu", "छ": "chha", "छैन": "chhaina", "छौ": "chhau",
@@ -38,6 +41,10 @@ _NEPALI = {
     "हुन्छ": "hunchha", "थियो": "thiyo", "राम्रो": "ramro",
 }
 _HINDI = {
+    "मिलकर": "milkar", "अच्छा": "achha", "लगा": "laga",
+    "ऐसा": "aisa", "हँसता": "hansta", "रहूँ": "rahun", "दरअसल": "darasal",
+    "इश्क": "ishq", "आती": "aati", "में": "mein", "इंकार": "inkaar",
+    "इकरार": "ikraar", "छुपा": "chhupa", "वो": "woh",
     "तुमसे": "tumse", "तुम": "tum", "मुझे": "mujhe", "प्यार": "pyaar",
     "है": "hai", "हूँ": "hoon", "हूं": "hoon", "मैं": "main",
     "तेरा": "tera", "तेरी": "teri", "तुम्हारा": "tumhara",

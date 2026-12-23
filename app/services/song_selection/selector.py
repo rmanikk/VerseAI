@@ -7,12 +7,20 @@ def select_section(segments, windows, duration, max_duration, candidates=5, excl
     if duration <= 0 or max_duration <= 0:
         raise ValueError("No usable audio duration")
 
-    valid = []
+    valid, lines = [], []
     for seg in segments:
         start = max(0.0, float(seg["start_seconds"]))
         end = min(duration, float(seg["end_seconds"]))
         if end > start:
             valid.append({"start": start, "end": end})
+            words = [w for w in seg.get("words", [])
+                     if w.get("matched") is not False and w.get("timestamp_assigned") is not False
+                     and w.get("start_seconds") is not None and w.get("end_seconds") is not None
+                     and 0 <= w["start_seconds"] < w["end_seconds"] <= duration]
+            for word in words:
+                start = min(start, word["start_seconds"])
+                end = max(end, word["end_seconds"])
+            lines.append((start, end, bool(words) and "matched" not in words[0]))
 
     valid.sort(key=lambda item: item["start"])
     if not valid:
@@ -105,6 +113,33 @@ def select_section(segments, windows, duration, max_duration, candidates=5, excl
         })
 
     scored.sort(key=lambda item: (item["score"], item["duration_seconds"]), reverse=True)
+
+    # Expand after ranking. Overlapping lines are indivisible, as are nearby
+    # ASR fragments straddling a 30-second selection-window seam.
+    phrases = []
+    for start, end, asr in sorted(lines):
+        seam = round(start / 30) * 30
+        if phrases and (start < phrases[-1][1] or (
+                asr and seam and abs(start - seam) <= .4 and abs(phrases[-1][1] - seam) <= .4)):
+            phrases[-1][1] = max(phrases[-1][1], end)
+        else:
+            phrases.append([start, end])
+
+    for item in scored:
+        start, end = item["start_seconds"], item["end_seconds"]
+        before, after = 0., duration
+        for a, b in phrases:
+            if b <= start:
+                before = b
+            elif a >= end:
+                after = a
+                break
+            else:
+                start, end = min(start, a), max(end, b)
+        left, right = max(before, round(start - .35, 6)), min(after, round(end + .45, 6))
+        item.update(start_seconds=left, end_seconds=right, duration_seconds=round(right - left, 6))
+        item["metadata"].update(leading_padding_seconds=round(start - left, 6),
+                                trailing_padding_seconds=round(right - end, 6))
 
     excluded_centers = excluded_centers or []
     if excluded_centers:

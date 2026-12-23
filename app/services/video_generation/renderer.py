@@ -82,10 +82,10 @@ def _highlight(start, end):
     # instead of flashing full cyan or borrowing time from another word.
     strength = min(1.0, ms / 240)
     peak = f"&H00FF{round(240 - 20 * strength):02X}{round(140 * (1 - strength)):02X}&"
-    edge = max(1, min(145, round(ms * .42)))
-    return (r"{\c&H00FFF8CC&"
-            rf"\t(0,{edge},1.3,\c{peak})"
-            rf"\t({ms-edge},{ms},0.8,\c&H00FFF8CC&)}}")
+    edge = max(1, min(180, round(ms * .36)))
+    return (r"{\c&H00FFFBE0&"
+            rf"\t(0,{edge},0.85,\c{peak})"
+            rf"\t({ms-edge},{ms},1.15,\c&H00FFFFFF&)}}")
 
 
 def _font_size(width):
@@ -122,10 +122,33 @@ def _plain_line(words, source, spans, first, last, field):
     return "".join(parts)
 
 
+def _display_segments(karaoke):
+    """Bridge brief pauses with neutral text only. Never move a vocal cue."""
+    visible = []
+    language = karaoke.get("language") or {}
+    if isinstance(language, dict):
+        language = language.get("detected") or language.get("requested")
+    for segment in karaoke.get("segments", []):
+        words = [w for w in segment.get("words", []) if _timed_word(w)]
+        if words:
+            start = min(float(w["start_seconds"]) for w in words)
+            end = max(float(w["end_seconds"]) for w in words)
+        elif not segment.get("words") and _timed_word(segment):
+            start, end = float(segment["start_seconds"]), float(segment["end_seconds"])
+        else:
+            continue
+        item = {"language": language, **segment}
+        if visible and 0 < start - visible[-1]["_display_end"] <= 1.35:
+            visible[-1]["_display_end"] = start
+        item["_display_end"] = end
+        visible.append(item)
+    return visible
+
+
 def _bilingual_rows(segment, duration, width, height, font_info, *, smooth=False):
+    from app.services.lyrics.romanizer import romanize_word
     segment_only = not segment.get("words")
     if segment_only:
-        from app.services.lyrics.romanizer import romanize_word
         source = str(segment.get("original_text") or segment.get("text") or "")
         tokens = source.split()
         displayed = str(segment.get("romanized_text") or segment.get("display_text") or "").split()
@@ -134,24 +157,31 @@ def _bilingual_rows(segment, duration, width, height, font_info, *, smooth=False
     words, source, spans = _word_layout(segment)
     if not words:
         return []
+    words = [dict(w) for w in words]
+    for word in words:
+        shown = word.get("romanized_text") or word.get("display_text")
+        if not shown or _has_devanagari(shown):
+            shown = romanize_word(word["text"], segment.get("language"))["romanized_text"]
+        word["romanized_text"] = shown
     path, face = str(font_info["path"]), font_info["index"]
     size = _font_size(width)
     max_width = width * .76
     face_font = ImageFont.truetype(path, size, index=face)
-    groups, first = [], 0
-
-    def fits(begin, end):
-        return all(face_font.getlength(_plain_line(words, source, spans, begin, end, field)) <= max_width
-                   for field in ("text", "romanized_text"))
-
+    # Minimize row count first, then squared unused space in both scripts.
+    best = {0: (0, 0., [])}
     for end in range(1, len(words) + 1):
-        if not fits(first, end):
-            if end - 1 > first:
-                groups.append((first, end - 1))
-                first = end - 1
-            if not fits(first, end):
-                raise RenderError("A lyric word is too wide to fit the video frame.")
-    groups.append((first, len(words)))
+        for begin in range(end - 1, -1, -1):
+            widths = [face_font.getlength(_plain_line(words, source, spans, begin, end, field))
+                      for field in ("text", "romanized_text")]
+            if max(widths) > max_width:
+                break
+            count, cost, previous = best[begin]
+            option = count + 1, cost + sum((max_width - w)**2 for w in widths), previous + [(begin, end)]
+            if end not in best or option < best[end]:
+                best[end] = option
+        if end not in best:
+            raise RenderError("A lyric word is too wide to fit the video frame.")
+    groups = best[len(words)][2]
     # Keep both scripts on screen together, including untimed words.
     if 2 * len(groups) * size > height * .76:
         raise RenderError("Bilingual lyrics exceed the safe frame height.")
@@ -161,9 +191,11 @@ def _bilingual_rows(segment, duration, width, height, font_info, *, smooth=False
         start, end = segment.get("start_seconds"), segment.get("end_seconds")
         if start is None or end is None or min(duration, float(end)) <= max(0., float(start)):
             return []
-        boundaries = [max(0., float(start)), min(duration, float(end))]
+        boundaries = [max(0., float(start)), min(duration, float(segment.get("_display_end", end)))]
     else:
         boundaries = sorted({t for _, start, end in timed for t in (start, end)})
+        if boundaries and segment.get("_display_end", 0) > boundaries[-1]:
+            boundaries.append(min(duration, segment["_display_end"]))
     rows = []
     for start, end in zip(boundaries, boundaries[1:]):
         if _ass_time(start) == _ass_time(end):
@@ -182,8 +214,8 @@ def render(audio_path, karaoke, out_path, width, height, fps, font="", backgroun
     out_path = Path(out_path)
     duration = float(karaoke["duration_seconds"])
 
-    if duration <= 0 or duration > 60:
-        raise RenderError("Rendered clip must be longer than zero and no longer than 60 seconds.")
+    if duration <= 0:
+        raise RenderError("Rendered clip must be longer than zero.")
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     ass_path = out_path.with_suffix(".ass")
@@ -231,7 +263,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     rows = []
     white = "&H00FFFFFF&"
 
-    for seg in karaoke.get("segments", []):
+    for seg in _display_segments(karaoke):
         if _has_devanagari(seg.get("original_text") or seg.get("text", "")):
             rows.extend(_bilingual_rows(seg, duration, width, height, font_info, smooth=True))
             continue
@@ -253,6 +285,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             timed = [(i, float(w["start_seconds"]), min(duration, float(w["end_seconds"])))
                      for i, w in enumerate(words) if _timed_word(w) and float(w["start_seconds"]) < duration]
             boundaries = sorted({t for _, a, b in timed for t in (a, b)})
+            if boundaries and seg["_display_end"] > boundaries[-1]:
+                boundaries.append(min(duration, seg["_display_end"]))
             for start, end in zip(boundaries, boundaries[1:]):
                 if _ass_time(start) == _ass_time(end):
                     continue
@@ -269,7 +303,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             continue
 
         # Legacy segment-only timing remains supported for older result payloads.
-        start, end = seg.get("start_seconds"), seg.get("end_seconds")
+        start, end = seg.get("start_seconds"), min(duration, seg["_display_end"])
         if start is None or end is None or float(end) <= float(start):
             continue
         text = style + _lyric_text(display_line, columns)
@@ -300,11 +334,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         "-vf", f"settb=1/10000,{subtitles},settb=1/{fps}",
         "-af", "asetpts=PTS-STARTPTS",
         "-map", "0:v:0", "-map", "1:a:0",
-        "-frames:v", str(int(round(duration * fps))),
         "-c:v", "libx264", "-preset", "ultrafast", "-threads", threads,
         "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "128k",
-        "-shortest", str(out_path.resolve()),
+        str(out_path.resolve()),
     ]
 
     try:

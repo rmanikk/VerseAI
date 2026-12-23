@@ -48,7 +48,8 @@ def _slice_aligned_segments(segments, source_start, source_end, calibration_ms):
             word = dict(source_word)
             start = word.get("start_seconds")
             end = word.get("end_seconds")
-            overlaps = start is not None and end is not None and end > source_start and start < source_end
+            overlaps = (word.get("matched") is not False and word.get("timestamp_assigned") is not False
+                        and start is not None and end is not None and end > source_start and start < source_end)
             if overlaps:
                 relative_start = max(0.0, min(duration, float(start) - source_start + delta))
                 relative_end = max(0.0, min(duration, float(end) - source_start + delta))
@@ -313,8 +314,8 @@ def _process_job(payload, progress):
         }
 
     duration = end - offset
-    if duration <= 0 or duration > 60:
-        raise PipelineError("Selected audio duration must be greater than zero and no longer than 60 seconds.")
+    if duration <= 0:
+        raise PipelineError("Selected audio duration must be greater than zero.")
 
     progress("audio_extraction", 54 if not explicit else 24)
     clip = work / "selected_audio.wav"
