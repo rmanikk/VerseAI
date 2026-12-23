@@ -1,8 +1,12 @@
 import re
+import shutil
+import subprocess
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+
+import numpy as np
 
 from app.services.lyrics.romanizer import romanize_text
 from app.services.pipeline import _slice_aligned_segments
@@ -47,6 +51,35 @@ class PassageTests(unittest.TestCase):
 
 
 class RenderingTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg required")
+    def test_decoded_bilingual_frames_cover_intro_gap_and_tail(self):
+        source = "तुमसे मिलकर अच्छा लगा! तुमसे मिलकर अच्छा लगा!"
+        try:
+            find_devanagari_font(source)
+        except DevanagariFontError as exc:
+            self.skipTest(str(exc))
+        segments = []
+        for start, text in ((.25, source), (3.5, "अच्छा लगा!")):
+            words = [word(token, start+i*.2, start+(i+1)*.2)
+                     for i, token in enumerate(text.split())]
+            segments.append(dict(text=text, words=words))
+        with TemporaryDirectory() as tmp:
+            wav, out = Path(tmp)/"test.wav", Path(tmp)/"test.mp4"
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                            "sine=duration=5", str(wav)], check=True)
+            renderer.render(wav, dict(duration_seconds=5, language="hi", segments=segments),
+                            out, 360, 640, 24)
+            data = subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(out),
+                                            "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+        frames = np.frombuffer(data, np.uint8).reshape(120, 640, 360, 3)
+        for frame in frames:
+            ink = np.flatnonzero(frame.max(axis=(1, 2)) > 65)
+            self.assertEqual(np.count_nonzero(np.diff(ink) > 3), 1)
+        cyan = frames[..., 2].astype(np.int16) - frames[..., 0]
+        peaks = cyan.reshape(120, 2, -1).max(axis=2)
+        self.assertTrue((peaks[8] > 50).all())
+        self.assertTrue((peaks[[0, 60, -1]] < 35).all())
+
     def test_short_gap_keeps_both_rows_neutral_without_retiming(self):
         segments = [dict(text=t, words=[word(t, a, b)]) for t, a, b in
                     [("म", .2, .4), ("तिमी", .6, .9)]]
@@ -56,20 +89,35 @@ class RenderingTests(unittest.TestCase):
         self.assertNotIn("_display_end", segments[0])
         self.assertEqual(items[0]["language"], "ne")
 
-    def test_neutral_pause_then_instrumental(self):
+    def test_neutral_intro_pauses_and_outro(self):
         segments = [dict(text=t, words=[word(t, a, b)]) for t, a, b in
                     [("I", .1, .16), ("stay", 1.48, 3), ("here", 6, 7)]]
         with TemporaryDirectory() as tmp, patch.object(renderer.subprocess, "run"):
             out = Path(tmp) / "out.mp4"
-            renderer.render("a.wav", dict(duration_seconds=7, segments=segments), out, 360, 640, 24)
+            renderer.render("a.wav", dict(duration_seconds=12, segments=segments), out, 360, 640, 24)
             rows = out.with_suffix(".ass").read_text().split("Dialogue: ")[1:]
-        self.assertEqual(len(rows), 4)
-        self.assertIn("0:00:00.16,0:00:01.48", rows[1])
-        self.assertNotIn(r"\t(", rows[1])
-        self.assertIn("0:00:01.48,0:00:03.00", rows[2])
-        self.assertIn("0:00:06.00", rows[3])
-        self.assertIn(r"\t(0,22,", rows[0])
-        self.assertIn(r"\t(1340,1520,", rows[2])
+        self.assertEqual(len(rows), 7)
+        self.assertIn("0:00:00.00,0:00:00.10", rows[0])
+        self.assertIn("0:00:00.16,0:00:01.48", rows[2])
+        self.assertIn("0:00:01.48,0:00:03.00", rows[3])
+        self.assertIn("0:00:03.00,0:00:06.00", rows[4])
+        self.assertIn("stay", rows[4])
+        self.assertIn("0:00:07.00,0:00:12.00", rows[6])
+        self.assertIn("here", rows[6])
+        for row in rows[::2]:
+            self.assertNotIn(r"\t(", row)
+        self.assertIn(r"\t(0,27,", rows[1])
+        self.assertIn(r"\t(920,1520,", rows[3])
+
+    def test_highlight_contrast_scales_with_available_time(self):
+        for ms in (20, 60, 120, 200, 400, 700, 1500):
+            tag = renderer._highlight(0, ms / 1000)
+            colours = re.findall(r"\\c&H00FF[0-9A-F]{2}([0-9A-F]{2})&", tag)
+            self.assertEqual((colours[0], colours[-1]), ("FF", "FF"))
+            contrast = 255 - int(colours[1], 16)
+            self.assertLessEqual(contrast, ms * .57 + .5)
+            if ms >= 700:
+                self.assertEqual(contrast, 255)
 
     def test_romanization(self):
         self.assertEqual(romanize_text("तुमसे मिलकर अच्छा लगा!", "hi"), "tumse milkar achha laga!")
@@ -88,8 +136,9 @@ class RenderingTests(unittest.TestCase):
             self.assertEqual(len(rows), 16)
             for a, b in zip(rows[::2], rows[1::2]):
                 self.assertEqual(a.split(",")[1:3], b.split(",")[1:3])
-                self.assertEqual(a.count(r"\N"), b.count(r"\N"))
-                self.assertNotIn(r"\fs", a+b)
+                self.assertNotIn(r"\N", a+b)
+                self.assertEqual(re.findall(r"\\fs[\d.]+", a), re.findall(r"\\fs[\d.]+", b))
+                self.assertEqual(re.findall(r"\\t\([^)]+\)", a), re.findall(r"\\t\([^)]+\)", b))
                 self.assertEqual(a.count(r"\t("), 2)
                 self.assertEqual(b.count(r"\t("), 2)
                 def plain(row):

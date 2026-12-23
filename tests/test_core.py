@@ -250,7 +250,10 @@ class CoreTests(unittest.TestCase):
             self.assertIn("namaste", ass)
             self.assertIn("नमस्ते", ass)
             self.assertIn(r"\c&H00FFDC00&", ass)
-            self.assertEqual(ass.count("Dialogue:"), 2)
+            self.assertEqual(ass.count("Dialogue:"), 6)
+            for style in ("Original", "Romanized"):
+                self.assertIn(f"0:00:00.00,0:00:00.10,{style}", ass)
+                self.assertIn(f"0:00:00.80,0:00:01.00,{style}", ass)
             self.assertIn("0:00:00.10,0:00:00.80,Original", ass)
             self.assertIn("0:00:00.10,0:00:00.80,Romanized", ass)
             self.assertIn("&H00FFDC00", ass)

@@ -78,14 +78,14 @@ def _word_layout(segment):
 def _highlight(start, end):
     """Ease only the fill colour, inside the ASS event's own time window."""
     ms = (round(end * 100) - round(start * 100)) * 10
-    # A one-frame syllable cannot show a full ramp. Limit its contrast
-    # instead of flashing full cyan or borrowing time from another word.
-    strength = min(1.0, ms / 240)
-    peak = f"&H00FF{round(240 - 20 * strength):02X}{round(140 * (1 - strength)):02X}&"
-    edge = max(1, min(180, round(ms * .36)))
-    return (r"{\c&H00FFFBE0&"
-            rf"\t(0,{edge},0.85,\c{peak})"
-            rf"\t({ms-edge},{ms},1.15,\c&H00FFFFFF&)}}")
+    # Keep the colour change per frame bounded even for one-frame syllables.
+    # Start and finish on the surrounding white, with no minimum cyan jump.
+    strength = min(1.0, ms / (450 + ms * 250 / 700))
+    peak = f"&H00FF{round(255 - 35 * strength):02X}{round(255 * (1 - strength)):02X}&"
+    edge = max(1, min(600, round(ms * .45)))
+    return (r"{\c&H00FFFFFF&"
+            rf"\t(0,{edge},1.05,\c{peak})"
+            rf"\t({ms-edge},{ms},0.95,\c&H00FFFFFF&)}}")
 
 
 def _font_size(width):
@@ -123,7 +123,7 @@ def _plain_line(words, source, spans, first, last, field):
 
 
 def _display_segments(karaoke):
-    """Bridge brief pauses with neutral text only. Never move a vocal cue."""
+    """Give each line exclusive screen time, independent of its word cues."""
     visible = []
     language = karaoke.get("language") or {}
     if isinstance(language, dict):
@@ -137,12 +137,41 @@ def _display_segments(karaoke):
             start, end = float(segment["start_seconds"]), float(segment["end_seconds"])
         else:
             continue
-        item = {"language": language, **segment}
-        if visible and 0 < start - visible[-1]["_display_end"] <= 1.35:
-            visible[-1]["_display_end"] = start
-        item["_display_end"] = end
-        visible.append(item)
+        if start < karaoke.get("duration_seconds", float("inf")):
+            visible.append({"language": language, **segment, "_display_start": start, "_display_end": end})
+    visible.sort(key=lambda item: item["_display_start"])
+    if visible:
+        visible[0]["_display_start"] = 0.
+        for current, following in zip(visible, visible[1:]):
+            current["_display_end"] = following["_display_start"]
+        visible[-1]["_display_end"] = karaoke.get("duration_seconds", visible[-1]["_display_end"])
     return visible
+
+
+def _handoff(segment, start, end):
+    """Ease line changes at 87–100% opacity, without layering extra rows."""
+    if "_display_start" not in segment:
+        return ""
+    offset = round(start * 1000)
+    enter = round(segment["_display_start"] * 1000) - offset
+    leave = round(segment["_display_end"] * 1000) - offset
+    ramp = min(160, (leave - enter) // 2)
+    if not ramp:
+        return ""
+    # ASS fade times are relative to each event, including held intervals.
+    return rf"{{\fade(32,0,32,{enter},{enter+ramp},{leave-ramp},{leave})}}"
+
+
+def _intervals(segment, timed):
+    if not timed:
+        return
+    left = segment.get("_display_start", min(a for _, a, _ in timed))
+    right = segment.get("_display_end", max(b for _, _, b in timed))
+    boundaries = sorted({left, right} | {t for _, a, b in timed for t in (a, b) if left < t < right})
+    for start, end in zip(boundaries, boundaries[1:]):
+        if _ass_time(start) != _ass_time(end):
+            active = next((i for i, a, b in reversed(timed) if a <= start < b), None)
+            yield start, end, active
 
 
 def _bilingual_rows(segment, duration, width, height, font_info, *, smooth=False):
@@ -167,45 +196,29 @@ def _bilingual_rows(segment, duration, width, height, font_info, *, smooth=False
     size = _font_size(width)
     max_width = width * .76
     face_font = ImageFont.truetype(path, size, index=face)
-    # Minimize row count first, then squared unused space in both scripts.
-    best = {0: (0, 0., [])}
-    for end in range(1, len(words) + 1):
-        for begin in range(end - 1, -1, -1):
-            widths = [face_font.getlength(_plain_line(words, source, spans, begin, end, field))
-                      for field in ("text", "romanized_text")]
-            if max(widths) > max_width:
-                break
-            count, cost, previous = best[begin]
-            option = count + 1, cost + sum((max_width - w)**2 for w in widths), previous + [(begin, end)]
-            if end not in best or option < best[end]:
-                best[end] = option
-        if end not in best:
-            raise RenderError("A lyric word is too wide to fit the video frame.")
-    groups = best[len(words)][2]
-    # Keep both scripts on screen together, including untimed words.
-    if 2 * len(groups) * size > height * .76:
-        raise RenderError("Bilingual lyrics exceed the safe frame height.")
+    # Fit both scripts together once, so highlights never reflow the text.
+    widest = max(face_font.getlength(_plain_line(words, source, spans, 0, len(words), field))
+                 for field in ("text", "romanized_text"))
+    size = min(size, height * .36, size * max_width / max(1, widest))
     timed = [(i, float(w["start_seconds"]), min(duration, float(w["end_seconds"])))
              for i, w in enumerate(words) if _timed_word(w) and float(w["start_seconds"]) < duration]
     if segment_only:
         start, end = segment.get("start_seconds"), segment.get("end_seconds")
         if start is None or end is None or min(duration, float(end)) <= max(0., float(start)):
             return []
-        boundaries = [max(0., float(start)), min(duration, float(segment.get("_display_end", end)))]
+        intervals = [(segment.get("_display_start", max(0., float(start))),
+                      segment.get("_display_end", min(duration, float(end))), None)]
     else:
-        boundaries = sorted({t for _, start, end in timed for t in (start, end)})
-        if boundaries and segment.get("_display_end", 0) > boundaries[-1]:
-            boundaries.append(min(duration, segment["_display_end"]))
+        intervals = _intervals(segment, timed)
     rows = []
-    for start, end in zip(boundaries, boundaries[1:]):
+    for start, end, active in intervals:
         if _ass_time(start) == _ass_time(end):
             continue
-        active = next((i for i, a, b in reversed(timed) if a <= start < b), None)
         for field, style, anchor in (("text", "Original", 2), ("romanized_text", "Romanized", 8)):
-            line = r"\N".join(_line_parts(words, source, spans, first, last, field, active,
-                                          _highlight(start, end) if smooth else None)
-                               for first, last in groups)
-            tags = f"{{\\an{anchor}\\q2\\pos({width//2},{height//2})}}"
+            line = _line_parts(words, source, spans, 0, len(words), field, active,
+                               _highlight(start, end) if smooth else None).replace(r"\N", " ")
+            tags = f"{{\\an{anchor}\\q2\\fs{size:.2f}\\pos({width//2},{height//2})}}"
+            tags += _handoff(segment, start, end)
             rows.append(f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},{style},,0,0,0,,{tags}{line}")
     return rows
 
@@ -284,13 +297,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             words, source, spans = _word_layout({**seg, "original_text": display_line})
             timed = [(i, float(w["start_seconds"]), min(duration, float(w["end_seconds"])))
                      for i, w in enumerate(words) if _timed_word(w) and float(w["start_seconds"]) < duration]
-            boundaries = sorted({t for _, a, b in timed for t in (a, b)})
-            if boundaries and seg["_display_end"] > boundaries[-1]:
-                boundaries.append(min(duration, seg["_display_end"]))
-            for start, end in zip(boundaries, boundaries[1:]):
-                if _ass_time(start) == _ass_time(end):
-                    continue
-                active = next((i for i, a, b in reversed(timed) if a <= start < b), None)
+            for start, end, active in _intervals(seg, timed):
                 if active is None:
                     line = _lyric_text(source, columns)
                 else:
@@ -299,14 +306,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                             + _lyric_text(source[begin:stop], columns) + r"{\c&H00FFFFFF&}"
                             + _lyric_text(source[stop:], columns))
                 rows.append(f"Dialogue: {int(active is not None)},{_ass_time(start)},"
-                            f"{_ass_time(end)},Main,,0,0,0,,{style}{line}")
+                            f"{_ass_time(end)},Main,,0,0,0,,{style}{_handoff(seg, start, end)}{line}")
             continue
 
         # Legacy segment-only timing remains supported for older result payloads.
-        start, end = seg.get("start_seconds"), min(duration, seg["_display_end"])
+        start, end = seg["_display_start"], seg["_display_end"]
         if start is None or end is None or float(end) <= float(start):
             continue
-        text = style + _lyric_text(display_line, columns)
+        text = style + _handoff(seg, start, end) + _lyric_text(display_line, columns)
         rows.append(
             f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Main,,0,0,0,,{text}"
         )
