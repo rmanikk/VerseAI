@@ -1,17 +1,24 @@
 """Process source audio using supplied-lyrics CTC alignment or legacy ASR fallback."""
 
 import copy
+import gc
 import json
+import logging
 import subprocess
+import tempfile
+import threading
+from contextlib import ExitStack
 from pathlib import Path
 
 from app.core.config import settings
+from app.services.karaoke import generate as generate_karaoke
 from app.services.audio_analysis.analyzer import probe, loudness_windows
 from app.services.lyrics.romanizer import romanize_segments
 from app.services.lyrics.language import reference_language
 from app.services.lyrics.verification import verify_reference
-from app.services.lyrics.transcriber import transcribe, transcribe_for_selection, unload_model
-from app.services.memory_monitor import StageMonitor, check_memory
+from app.services.lyrics.transcriber import reliable_segments, transcribe, transcribe_for_selection, unload_model
+from app.services.memory_monitor import MemoryPressureError, StageMonitor, check_memory, whisper_workspace_mb
+from app.services.synchronization import music
 from app.services.song_selection.selector import select_section
 from app.services.synchronization.aligner import normalize_segments
 from app.services.synchronization.ctc_aligner import (
@@ -23,6 +30,15 @@ from app.services.video_generation.renderer import render
 
 class PipelineError(ValueError):
     code = "PROCESSING_FAILED"
+
+
+def _automatic_lyrics(segments, duration):
+    filtered, quality = reliable_segments(segments, duration)
+    if not filtered:
+        error = PipelineError("No reliable timed lyrics were recognized. Please supply lyrics for this song.")
+        error.code = "NO_RELIABLE_LYRICS"
+        raise error
+    return filtered, quality
 
 
 def _prepare_reference(payload):
@@ -133,9 +149,12 @@ def _extract_canonical_clip(source, output, offset, duration):
         raise err from exc
 
 
-def _align(*args, **kwargs):
+def _align(path, reference, **kwargs):
     try:
-        return align_audio_reference(*args, **kwargs)
+        unload_model()
+        route = music.select(reference, kwargs.get("language"))[0] if kwargs.get("supplied") else None
+        check_memory(f"ctc_{route}" if route else "lyrics_alignment")
+        return align_audio_reference(path, reference, **kwargs)
     finally:
         if not settings.keep_models_loaded:
             unload_alignment_model()
@@ -157,16 +176,44 @@ def _select_transcription(*args, **kwargs):
             unload_model()
 
 
+_processing_lock = threading.Lock()
+
+
 def process_job(payload, progress):
+    # Also cover direct callers and multiple managers in the same worker process.
+    with _processing_lock:
+        return _run_job(payload, progress)
+
+
+def _run_job(payload, progress):
     monitor = StageMonitor()
     try:
         with monitor:
-            check_memory()
+            try:
+                check_memory("audio_validation")
+            except MemoryPressureError:
+                # Reclaim idle caches before refusing a new job, even if the
+                # operator normally keeps weights warm between requests.
+                unload_model()
+                unload_alignment_model()
+                gc.collect()
+                check_memory("audio_validation")
 
             def report(stage, percentage):
+                if stage in {"transcription", "lyrics_verification"}:
+                    unload_alignment_model()
+                if stage in {"video_rendering", "karaoke_generation"}:
+                    unload_alignment_model()
+                    unload_model()
+                gc.collect()
                 monitor.mark(stage)
-                if stage in {"lyrics_alignment", "transcription", "lyrics_verification", "video_rendering"}:
-                    check_memory()
+                # Alignment checks at model entry (slicing is cheap). Karaoke
+                # owns its failure boundary after the original has validated.
+                if stage in {"transcription", "lyrics_verification"}:
+                    model = payload.get("transcription_model") or settings.transcription_model
+                    check_memory(stage, workspace_mb=whisper_workspace_mb(settings.model_dir, model))
+                elif stage not in {"lyrics_alignment", "karaoke_generation"}:
+                    check_memory(stage)
                 progress(stage, percentage)
 
             result = _process_job(payload, report)
@@ -175,7 +222,14 @@ def process_job(payload, progress):
             "memory_scope": "python_process_only_excludes_ffmpeg",
             "stages": monitor.stages,
         }
+        if isinstance(exc, MemoryPressureError):
+            exc.processing_diagnostics["memory"] = exc.details
         raise
+    finally:
+        if not settings.keep_models_loaded:
+            unload_alignment_model()
+            unload_model()
+        gc.collect()
     result["processing_diagnostics"] = {
         "memory_scope": "python_process_only_excludes_ffmpeg",
         "stages": monitor.stages,
@@ -184,6 +238,18 @@ def process_job(payload, progress):
 
 
 def _process_job(payload, progress):
+    with ExitStack() as cleanup:
+        return _build_flow(payload, progress, cleanup)
+
+
+def _remove_clip(path):
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        logging.getLogger(__name__).warning("Could not remove temporary PCM clip", exc_info=True)
+
+
+def _build_flow(payload, progress, cleanup):
     source = Path(payload["audio_path"])
     if not source.is_file():
         raise PipelineError("The temporary audio file is missing.")
@@ -281,8 +347,7 @@ def _process_job(payload, progress):
                 settings.transcription_compute_type,
                 payload.get("language") or settings.language or None,
             )
-            if not full_segments:
-                raise PipelineError("No lyric-bearing vocal segments were recognized in the song.")
+            full_segments, _ = _automatic_lyrics(full_segments, full_duration)
 
         progress("section_selection", 46)
         windows = loudness_windows(source, full_duration)
@@ -312,13 +377,16 @@ def _process_job(payload, progress):
             "language": selection_meta.get("detected_language"),
             "purpose": "candidate_section_selection_only",
         }
+        del windows, full_segments
 
     duration = end - offset
     if duration <= 0:
         raise PipelineError("Selected audio duration must be greater than zero.")
 
     progress("audio_extraction", 54 if not explicit else 24)
-    clip = work / "selected_audio.wav"
+    with tempfile.NamedTemporaryFile(dir=work, suffix=".wav", delete=False) as handle:
+        clip = Path(handle.name)
+    cleanup.callback(_remove_clip, clip)
     _extract_canonical_clip(source, clip, offset, duration)
 
     calibration = payload.get("synchronization_offset_ms")
@@ -328,6 +396,7 @@ def _process_job(payload, progress):
     if supplied_lyrics:
         progress("lyrics_alignment", 65)
         aligned = _slice_aligned_segments(full_aligned, offset, end, calibration)
+        del full_aligned
         validation = _section_alignment_validation(aligned, full_alignment_validation)
         if validation["matched_words"] == 0:
             error = PipelineError(
@@ -372,8 +441,8 @@ def _process_job(payload, progress):
         recognized = None
         verification_warning = None
         if settings.verify_with_whisper:
-            progress("lyrics_verification", 72)
             try:
+                progress("lyrics_verification", 72)
                 recognized, _ = _transcribe(
                     clip, payload.get("transcription_model") or settings.transcription_model,
                     settings.model_dir, settings.transcription_compute_type, supplied_language,
@@ -392,8 +461,9 @@ def _process_job(payload, progress):
             payload.get("language") or settings.language or None,
             initial_prompt=lyrics_prompt,
         )
-        if not segments:
-            raise PipelineError("No lyrics were recognized in the selected audio section.")
+        segments, quality = _automatic_lyrics(segments, duration)
+        quality["mean_word_confidence"] = _mean_word_confidence(segments)
+        transcription_meta["automatic_lyrics"] = quality
 
         if selection_transcription:
             transcription_meta["selection_pass"] = selection_transcription
@@ -405,6 +475,8 @@ def _process_job(payload, progress):
         romanized_asr = romanize_segments(segments, detected_language)
         karaoke = normalize_segments(romanized_asr, offset, duration, calibration_ms=calibration)
         original_transcription = copy.deepcopy(karaoke["segments"])
+        if not any(s["words"] for s in original_transcription):
+            raise PipelineError("No usable word times after calibration. Please supply lyrics or adjust timing.")
         # CTC can refine the recognized text's timings without changing its wording.
         # If its local model is absent or incompatible, retain explicitly labelled ASR times.
         progress("lyrics_alignment", 70)
@@ -423,7 +495,7 @@ def _process_job(payload, progress):
                 karaoke["alignment_confidence"] = ctc_meta["alignment_confidence"]
                 karaoke["transcription_alignment"] = ctc_meta
                 transcription_meta["word_timestamp_method"] = "ctc_forced_alignment"
-        except (AlignmentModelUnavailable, AlignmentModelIncompatible, AlignmentAudioTooLong, ValueError) as exc:
+        except (AlignmentModelUnavailable, AlignmentModelIncompatible, AlignmentAudioTooLong, MemoryPressureError, ValueError) as exc:
             alignment_warning = f"CTC unavailable for transcription; using transcription timestamps: {exc}"
 
         karaoke["language"] = {
@@ -489,6 +561,13 @@ def _process_job(payload, progress):
     video.update(verified)
 
     warnings = []
+    if not supplied_lyrics:
+        warnings.append("Automatic lyrics may be incomplete. Review the recognized words against the audio.")
+        probability = transcription_meta.get("language_probability")
+        if probability is not None and probability < .5:
+            warnings.append("Language detection has low confidence. Check the language and romanization.")
+        if quality["status"] == "partial":
+            warnings.append("Partial transcription. Unreliable items were omitted or marked uncertain.")
     if not supplied_lyrics and alignment_warning:
         warnings.append(alignment_warning)
     if not explicit:
@@ -505,8 +584,12 @@ def _process_job(payload, progress):
         if karaoke["alignment_status"] != "aligned_unverified":
             warnings.append("Some supplied words were not confidently aligned and have no word timestamps.")
 
+    progress("karaoke_generation", 96)
+    assets = generate_karaoke(clip, video["path"], karaoke, verified, probe_video, warnings)
     return {
         "schema_version": "1.1",
+        "flow_status": "completed",
+        "karaoke": assets,
         "job_id": payload.get("job_id"),
         "request_id": payload["request_id"],
         "attempt": payload.get("attempt", 1),

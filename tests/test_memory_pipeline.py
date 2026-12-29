@@ -1,4 +1,5 @@
 import dataclasses
+from tests.memory_fixture import ample_memory
 import shutil
 import tempfile
 import threading
@@ -121,6 +122,7 @@ class DiagnosticsTests(unittest.TestCase):
 
 
 class TranscriptionPipelineTests(unittest.TestCase):
+    @ample_memory
     def test_missing_ctc_keeps_actual_transcription_times_and_warns(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "song.wav"
@@ -186,6 +188,7 @@ class WorkerTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg tools required")
 class PipelineRenderTests(unittest.TestCase):
+    @ample_memory
     def test_supplied_lyrics_render_and_probe_without_changing_timing(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

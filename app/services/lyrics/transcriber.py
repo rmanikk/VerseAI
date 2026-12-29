@@ -113,6 +113,8 @@ def _transcribe(path, model_name, model_dir, compute_type, language=None, initia
                 # Kept for compatibility; this value is a log probability, not a 0–1 score.
                 "confidence": log_probability,
                 "log_probability": log_probability,
+                "no_speech_probability": getattr(segment, "no_speech_prob", None),
+                "compression_ratio": getattr(segment, "compression_ratio", None),
                 "uncertain": log_probability is not None and log_probability < -0.8,
                 "words": words,
             })
@@ -136,6 +138,41 @@ def _transcribe(path, model_name, model_dir, compute_type, language=None, initia
                 "initial_prompt_used": prompt is not None,
             },
         }
+
+
+def reliable_segments(segments, duration):
+    """Keep timed evidence only. Never fill gaps with the decoder's line text."""
+    kept = []
+    omitted = uncertain = 0
+    for segment in segments:
+        words = segment.get("words") or []
+        score = segment.get("log_probability")
+        silence = segment.get("no_speech_probability") or 0
+        # Reject repetitive decoding loops even after Whisper exhausts its retries.
+        if (not words or silence > settings.whisper_no_speech_threshold
+                or (segment.get("compression_ratio") or 0) > 2.4
+                or (score is not None and score < settings.whisper_log_prob_threshold)):
+            omitted += len(words) or 1
+            continue
+        valid = []
+        for word in words:
+            start, end = word.get("start_seconds"), word.get("end_seconds")
+            confidence = word.get("confidence")
+            if (start is None or end is None or not 0 <= start < end or start >= duration
+                    or not any(c.isalnum() for c in word["text"])
+                    or (confidence is not None and not settings.uncertain_word_threshold <= confidence <= 1)):
+                omitted += 1
+                continue
+            doubtful = bool(confidence is None or segment.get("uncertain") or word.get("uncertain"))
+            uncertain += int(doubtful)
+            valid.append({**word, "end_seconds": min(duration, end), "uncertain": doubtful})
+        if valid:
+            kept.append({**segment, "words": valid,
+                         "text": " ".join(w["text"] for w in valid),
+                         "start_seconds": min(w["start_seconds"] for w in valid),
+                         "end_seconds": max(w["end_seconds"] for w in valid)})
+    return kept, {"status": "partial" if omitted or uncertain else "recognized",
+                  "omitted_items": omitted, "uncertain_words": uncertain}
 
 
 def unload_model():

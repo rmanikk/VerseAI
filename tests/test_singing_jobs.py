@@ -27,7 +27,7 @@ def test_english_job_uses_music_checkpoint(tmp_path, monkeypatch, language):
     monkeypatch.setattr(ctc, "_SESSION_KEY", ("legacy", ctc.MODEL_PATH, None))
     monkeypatch.setattr(ctc, "_SESSION_LOAD_SECONDS", None)
     monkeypatch.setattr(pipeline, "probe", lambda path: {"duration_seconds": 4})
-    monkeypatch.setattr(pipeline, "check_memory", lambda: None)
+    monkeypatch.setattr(pipeline, "check_memory", lambda stage: None)
     monkeypatch.setattr(pipeline, "settings", SimpleNamespace(
         language="", keep_models_loaded=False, synchronization_offset_ms=0))
     wave = np.zeros((1,64000),np.float32)

@@ -1,4 +1,5 @@
 import tempfile
+from tests.memory_fixture import ample_memory
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -6,6 +7,7 @@ from unittest.mock import patch
 from app.services import pipeline
 
 
+@ample_memory
 class PipelineCTCTests(unittest.TestCase):
     def test_romanized_lyrics_use_ctc_without_selected_clip_whisper(self):
         with tempfile.TemporaryDirectory() as tmp:

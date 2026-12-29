@@ -75,37 +75,56 @@ def _word_layout(segment):
     return words, source, spans
 
 
+def _fill_colour(duration_cs, remaining=1.0):
+    # A 40 ms CTC cue has only one or two frames. Limit its excursion
+    # from the held colour instead of stretching it over the next word.
+    strength = min(1, duration_cs / 20) * remaining
+    return f"&H00FF{232-round(12*strength):02X}{156-round(156*strength):02X}&"
+
+
 def _highlight(start, end):
-    """Ease only the fill colour, inside the ASS event's own time window."""
-    ms = (round(end * 100) - round(start * 100)) * 10
-    # Keep the colour change per frame bounded even for one-frame syllables.
-    # Start and finish on the surrounding white, with no minimum cyan jump.
-    strength = min(1.0, ms / (450 + ms * 250 / 700))
-    peak = f"&H00FF{round(255 - 35 * strength):02X}{round(255 * (1 - strength)):02X}&"
-    edge = max(1, min(600, round(ms * .45)))
-    return (r"{\c&H00FFFFFF&"
-            rf"\t(0,{edge},1.05,\c{peak})"
-            rf"\t({ms-edge},{ms},0.95,\c&H00FFFFFF&)}}")
+    """Sweep across the shaped word, including ligatures, on the ASS time grid."""
+    cs = round(end * 100) - round(start * 100)
+    return rf"{{\2c&H00FFFFFF&\c{_fill_colour(cs)}\kf{cs}}}"
+
+
+def _completed(word, start, tail_cs):
+    # Resume the same 240 ms transition even across several short cues.
+    # Never return a sung word to the upcoming colour during a rest.
+    finish = round(float(word["end_seconds"]) * 100)
+    duration = finish - round(float(word["start_seconds"]) * 100)
+    left = max(0, 24 - (round(start * 100) - finish))
+    colour = _fill_colour(duration, left / 24)
+    settle = rf"\t(0,{10*left},\c&H00FFE89C&)" if left else ""
+    # During a long rest leading into a line change, ease toward the
+    # incoming line's white without altering the timing of either line.
+    exit_tint = rf"\t({10*tail_cs-200},{10*tail_cs},\c&H00FFFADB&)" if tail_cs >= 44 else ""
+    return rf"{{\c{colour}{settle}{exit_tint}}}"
 
 
 def _font_size(width):
     return max(24, min(68, round(width * 0.068)))
 
 
-def _line_parts(words, source, spans, first, last, field, active=None, highlight=None):
-    """Keep the source separators and apply colour only to the selected word."""
+def _line_parts(words, source, spans, field, active, start, end, display_end, columns=None):
+    """Use the same cue clock on both scripts without splitting shaped glyphs."""
+    def escape(text):
+        return _lyric_text(text, columns) if columns else _safe_ass(text)
+
     parts = []
-    for index in range(first, last):
-        begin, end = spans[index]
-        previous_end = spans[index - 1][1] if index > first else (0 if first == 0 else begin)
-        parts.append(_safe_ass(source[previous_end:begin]))
-        value = words[index].get(field)
-        if value is None:
-            value = words[index].get("display_text", words[index].get("text", ""))
-        tag = (highlight or r"{\c&H00FFDC00&}") if index == active else r"{\c&H00FFFFFF&}"
-        parts.append(tag + _safe_ass(value) + r"{\c&H00FFFFFF&}")
-    if last == len(words) and last:
-        parts.append(_safe_ass(source[spans[last - 1][1]:]))
+    tail_cs = round((end-start)*100) if active is None and end == display_end else 0
+    cursor = 0
+    for index, (word, (begin, stop)) in enumerate(zip(words, spans)):
+        parts.append(escape(source[cursor:begin]))
+        value = escape(str(word.get(field) or word.get("text", "")))
+        if index == active:
+            # End the sweep before punctuation or the following word.
+            value = _highlight(start, end) + value + r"{\kf0\c&H00FFFFFF&}"
+        elif _timed_word(word) and float(word["end_seconds"]) <= start:
+            value = _completed(word, start, tail_cs) + value + r"{\c&H00FFFFFF&}"
+        parts.append(value)
+        cursor = stop
+    parts.append(escape(source[cursor:]))
     return "".join(parts)
 
 
@@ -162,6 +181,16 @@ def _handoff(segment, start, end):
     return rf"{{\fade(32,0,32,{enter},{enter+ramp},{leave-ramp},{leave})}}"
 
 
+def _cue_words(words):
+    """Clip overlapping visual cues at the next onset, leaving JSON untouched."""
+    result = list(words)
+    timed = sorted((float(w["start_seconds"]), i) for i, w in enumerate(words) if _timed_word(w))
+    for (_, i), (onset, _) in zip(timed, timed[1:]):
+        if float(words[i]["end_seconds"]) > onset:
+            result[i] = {**words[i], "end_seconds": onset}
+    return result
+
+
 def _intervals(segment, timed):
     if not timed:
         return
@@ -174,7 +203,7 @@ def _intervals(segment, timed):
             yield start, end, active
 
 
-def _bilingual_rows(segment, duration, width, height, font_info, *, smooth=False):
+def _bilingual_rows(segment, duration, width, height, font_info):
     from app.services.lyrics.romanizer import romanize_word
     segment_only = not segment.get("words")
     if segment_only:
@@ -186,7 +215,7 @@ def _bilingual_rows(segment, duration, width, height, font_info, *, smooth=False
     words, source, spans = _word_layout(segment)
     if not words:
         return []
-    words = [dict(w) for w in words]
+    words = [dict(w) for w in _cue_words(words)]
     for word in words:
         shown = word.get("romanized_text") or word.get("display_text")
         if not shown or _has_devanagari(shown):
@@ -215,10 +244,10 @@ def _bilingual_rows(segment, duration, width, height, font_info, *, smooth=False
         if _ass_time(start) == _ass_time(end):
             continue
         for field, style, anchor in (("text", "Original", 2), ("romanized_text", "Romanized", 8)):
-            line = _line_parts(words, source, spans, 0, len(words), field, active,
-                               _highlight(start, end) if smooth else None).replace(r"\N", " ")
+            line = _line_parts(words, source, spans, field, active, start, end,
+                               segment.get("_display_end")).replace(r"\N", " ")
             tags = f"{{\\an{anchor}\\q2\\fs{size:.2f}\\pos({width//2},{height//2})}}"
-            tags += _handoff(segment, start, end)
+            tags += r"{\c&H00FFFFFF&}" + _handoff(segment, start, end)
             rows.append(f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},{style},,0,0,0,,{tags}{line}")
     return rows
 
@@ -278,7 +307,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
     for seg in _display_segments(karaoke):
         if _has_devanagari(seg.get("original_text") or seg.get("text", "")):
-            rows.extend(_bilingual_rows(seg, duration, width, height, font_info, smooth=True))
+            rows.extend(_bilingual_rows(seg, duration, width, height, font_info))
             continue
         words = seg.get("words", [])
         timed_words = [
@@ -295,16 +324,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             # One visible line at a time. Reuse the same punctuation and
             # whitespace during pauses, so word changes cannot shift wrapping.
             words, source, spans = _word_layout({**seg, "original_text": display_line})
+            words = _cue_words(words)
             timed = [(i, float(w["start_seconds"]), min(duration, float(w["end_seconds"])))
                      for i, w in enumerate(words) if _timed_word(w) and float(w["start_seconds"]) < duration]
             for start, end, active in _intervals(seg, timed):
-                if active is None:
-                    line = _lyric_text(source, columns)
-                else:
-                    begin, stop = spans[active]
-                    line = (_lyric_text(source[:begin], columns) + _highlight(start, end)
-                            + _lyric_text(source[begin:stop], columns) + r"{\c&H00FFFFFF&}"
-                            + _lyric_text(source[stop:], columns))
+                line = _line_parts(words, source, spans, "text", active, start, end,
+                                   seg["_display_end"], columns)
                 rows.append(f"Dialogue: {int(active is not None)},{_ass_time(start)},"
                             f"{_ass_time(end)},Main,,0,0,0,,{style}{_handoff(seg, start, end)}{line}")
             continue
@@ -381,6 +406,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             "alignment": "center",
             "word_wrapping": "automatic",
             "active_word_colour": "#00DCFF",
+            "completed_word_colour": "#9CE8FF",
             "upcoming_word_colour": "#FFFFFF",
             "safe_margins": "12_percent",
             "bilingual": bool(font_info),

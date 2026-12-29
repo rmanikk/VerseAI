@@ -9,6 +9,7 @@ from app.core.config import settings
 from app.core.security import require_service_auth
 from app.models.schemas import JobAccepted, JobOptions, RevisionRequest
 from app.services.jobs.manager import manager
+from app.services.karaoke import ASSETS
 
 router=APIRouter(prefix="/v1", dependencies=[Depends(require_service_auth)])
 MAGIC=(b"RIFF",b"\x1aE\xdf\xa3",b"OggS",b"fLaC",b"ID3",b"\xff\xfb",b"\xff\xf3",b"\xff\xf2",b"\xff\xf1",b"\xff\xf9")
@@ -60,7 +61,28 @@ def get_result(job_id: str):
     if not row: raise HTTPException(404,detail={"code":"JOB_NOT_FOUND","message":"Job was not found."})
     if row["status"]!="COMPLETED": raise HTTPException(409,detail={"code":"RESULT_NOT_READY","message":f"Job status is {row['status']}."})
     result=json.loads(row["result"]); result["video"]["download_url"]=f"/v1/jobs/{job_id}/video"
+    for key in ASSETS:
+        asset = result.get("karaoke", {}).get(key)
+        if asset:
+            asset["download_url"] = f"/v1/jobs/{job_id}/karaoke/{key}"
+            if key in {"instrumental", "video"}:
+                # Retain service-to-service downloads for existing integrations.
+                asset["user_visible"] = key == "video"
+    result["video"]["user_visible"] = True
     return result
+
+
+@router.get("/jobs/{job_id}/karaoke/{asset}")
+def get_karaoke_asset(job_id: str, asset: str):
+    result = get_result(job_id)
+    if asset not in ASSETS or asset not in result.get("karaoke", {}):
+        raise HTTPException(404, detail={"code": "ARTIFACT_UNAVAILABLE", "message": "Asset unavailable."})
+    filename, media_type = ASSETS[asset]
+    payload = json.loads(manager.get(job_id)["payload"])
+    path = Path(payload["attempt_dir"]) / filename
+    if not path.is_file():
+        raise HTTPException(410, detail={"code": "ARTIFACT_EXPIRED", "message": "Asset expired."})
+    return FileResponse(path, media_type=media_type, filename=f"verseai-{job_id}-{filename}")
 
 
 @router.get("/jobs/{job_id}/video")

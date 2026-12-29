@@ -152,8 +152,8 @@ def _load_session_locked(route):
     options = ort.SessionOptions()
     options.intra_op_num_threads = 4 if route == "music" else max(1, settings.alignment_cpu_threads)
     options.inter_op_num_threads = 1
-    options.enable_cpu_mem_arena = route == "music"
-    options.enable_mem_pattern = route == "music"
+    options.enable_cpu_mem_arena = False
+    options.enable_mem_pattern = False
     started = time.monotonic()
     try:
         session = ort.InferenceSession(
@@ -259,12 +259,22 @@ def _project_logits(logits, unique_ids, vocabulary_size):
 
 
 def _infer_emissions(path, session, target_ids, vocabulary_size, route="legacy"):
+    chunks = _iter_audio_chunks(path)
+    try:
+        return _collect_emissions(chunks, session, target_ids, vocabulary_size, route)
+    finally:
+        # A traceback can retain a suspended decoder and its open file on Windows.
+        if hasattr(chunks, "close"):
+            chunks.close()
+
+
+def _collect_emissions(chunks, session, target_ids, vocabulary_size, route):
     np = _numpy()
     unique_ids = list(dict.fromkeys([0, *target_ids]))
     if any(i < 0 or i >= vocabulary_size for i in unique_ids):
         raise AlignmentModelIncompatible("CTC target contains a token outside the model vocabulary.")
     store, cursor, duration = None, 0, 0.0
-    for audio, first, stop, duration in _iter_audio_chunks(path):
+    for audio, first, stop, duration in chunks:
         if store is None:
             capacity = max(1, math.ceil(duration / FRAME_SECONDS))
             needed = capacity * len(unique_ids) * 4
@@ -298,7 +308,9 @@ def _infer_emissions(path, session, target_ids, vocabulary_size, route="legacy")
             raise AlignmentModelIncompatible("CTC output exceeds the configured 50 Hz timebase.")
         store[cursor:cursor + len(projected)] = projected
         cursor += len(projected)
-        del output, audio
+        del output, audio, feed, projected
+        if route == "music":
+            del features
     if store is None or not cursor:
         raise ValueError("Audio contains no CTC frames.")
     return store[:cursor], {v: i for i, v in enumerate(unique_ids)}, duration

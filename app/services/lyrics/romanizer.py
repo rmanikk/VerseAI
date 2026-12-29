@@ -174,7 +174,8 @@ def romanize_segments(segments: list[dict], language: str) -> list[dict]:
             word["display_text"] = romanize_text(word["original_text"], language)
             word.update(romanize_word(word["original_text"], language, word["display_text"]))
             confidence = word.get("confidence")
-            word["uncertain"] = confidence is not None and float(confidence) < 0.45
+            word["uncertain"] = bool(word.get("uncertain") or
+                                     (confidence is not None and float(confidence) < 0.45))
             words.append(word)
         item["words"] = words
         output.append(item)

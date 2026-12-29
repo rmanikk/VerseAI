@@ -100,11 +100,10 @@ class BilingualRenderingTests(unittest.TestCase):
             self.assertEqual((original[0][2], roman[0][2]), ("Original", "Romanized"))
         second = [row for key, row in pairs if key[0] == "0:00:00.40" and key[1] == "0:00:00.70"]
         self.assertEqual(len(second), 2)
-        self.assertIn(r"{\c&H00FFDC00&}तिमीलाई", second[0])
-        self.assertIn(r"{\c&H00FFDC00&}timilai", second[1])
+        self.assertIn(r"\kf30}तिमीलाई", second[0])
+        self.assertIn(r"\kf30}timilai", second[1])
         for _, row in pairs:
-            self.assertNotIn(r"{\c&H00FFDC00&}माया", row)
-            self.assertNotIn(r"{\c&H00FFDC00&}maya", row)
+            self.assertNotRegex(row, r"\\kf\d+\}(माया|maya)")
 
     def test_english_is_one_line_and_escaping_is_preserved(self):
         segment = {"text": "I love you!", "display_text": "I love you!", "words": [
@@ -127,8 +126,8 @@ class BilingualRenderingTests(unittest.TestCase):
         final = rows[-2:]
         contents = [re.sub(r"\{[^}]*\}", "", row.split(",", 9)[-1]) for row in final]
         self.assertEqual(contents, ["I  love तिमी!", "I  love timi!"])
-        self.assertIn(r"{\c&H00FFDC00&}तिमी!", final[0])
-        self.assertIn(r"{\c&H00FFDC00&}timi!", final[1])
+        self.assertIn(r"\kf30}तिमी!", final[0])
+        self.assertIn(r"\kf30}timi!", final[1])
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg tools required")
     def test_real_ffmpeg_renders_both_scripts_with_complex_shaping(self):

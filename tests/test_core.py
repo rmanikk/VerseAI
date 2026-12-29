@@ -1,4 +1,5 @@
 import json
+from tests.memory_fixture import ample_memory
 import tempfile
 import unittest
 from pathlib import Path
@@ -213,6 +214,7 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(meta["status"],"lyrics_mismatch")
         self.assertEqual(same[0]["words"][0]["text"],"hello")
 
+    @ample_memory
     def test_pipeline_honors_explicit_timestamps(self):
         with tempfile.TemporaryDirectory() as tmp:
             source=Path(tmp)/"source.wav"; source.write_bytes(b"audio")
@@ -225,6 +227,7 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(result["selected_section"]["start_seconds"],42.5)
             self.assertEqual(result["selected_section"]["metadata"]["method"],"admin_timestamp")
 
+    @ample_memory
     def test_pipeline_rejects_timestamp_beyond_audio(self):
         with tempfile.TemporaryDirectory() as tmp:
             source=Path(tmp)/"source.wav"; source.write_bytes(b"audio")
