@@ -100,6 +100,53 @@ def stream(path, kind):
                                     "-map", "0:" + kind, "-c", "copy", "-f", "hash", "-"])
 
 
+def test_sustained_mask_dip_reduces_residual_without_suppressing_transients():
+    mask = np.array([[.85, .50, .85], [.03, .03, .03], [0., .6, 0.]], dtype="f")
+    previous = (1 - mask) * (1 - mask**2)
+    separation.refine_mask(mask)
+    residual = 1 - mask
+    assert residual[0, 1] < .8 * previous[0, 1]
+    assert np.allclose(residual[1:], previous[1:])
+
+
+@pytest.mark.skipif(not (settings.model_dir / separation.CHECKPOINT).exists(), reason="UMX required")
+@ample_memory
+def test_real_expanded_flow_and_karaoke(tmp_path, monkeypatch):
+    source = tmp_path / "mix.wav"
+    mixture(source, 24)
+    line = dict(text="summer", start_seconds=10., end_seconds=14., confidence=.95)
+    monkeypatch.setattr(pipeline, "_select_transcription",
+                        lambda *a: ([dict(line, words=[line])], {"detected_language": "en"}))
+    monkeypatch.setattr(pipeline, "_transcribe", lambda *a, **kw: ([], {}))
+    def unavailable(*a, **kw):
+        raise pipeline.AlignmentModelUnavailable("use evidence")
+    monkeypatch.setattr(pipeline, "_align", unavailable)
+    measured = []
+    extract = pipeline._extract_canonical_clip
+
+    def capture(source, clip, offset, duration):
+        extract(source, clip, offset, duration)
+        with wave.open(str(clip)) as wav:
+            measured.append(wav.getnframes() / wav.getframerate())
+
+    monkeypatch.setattr(pipeline, "_extract_canonical_clip", capture)
+    result = pipeline.process_job(dict(audio_path=str(source), attempt_dir=str(tmp_path),
+        request_id="expanded", synchronization_offset_ms=0, width=360, height=640, fps=24),
+        lambda *args: None)
+    assert result["karaoke"]["status"] == "completed"
+    flow, video = tmp_path / "lyric_reel.mp4", tmp_path / "karaoke.mp4"
+    info, other = pipeline.probe_video(flow), pipeline.probe_video(video)
+    print("selection", result["selected_section"]["duration_seconds"], "PCM", measured,
+          "Flow", info, "Karaoke", other)
+    assert measured == [15]
+    assert info["duration_seconds"] == other["duration_seconds"] == 15
+    assert info["frame_count"] == other["frame_count"] == "360"
+    assert stream(flow, "v") == stream(video, "v")
+    assert stream(flow, "a") != stream(video, "a") == stream(tmp_path / "instrumental.m4a", "a")
+    word = result["lyrics"]["segments"][0]["words"][0]
+    assert (word["start_seconds"], word["original_start_seconds"]) == (5.5, 10)
+
+
 @pytest.mark.skipif(not (shutil.which(settings.ffmpeg) and shutil.which(settings.ffprobe)),
                     reason="FFmpeg required")
 @pytest.mark.parametrize("failure", [None, "instrumental", "video"])
@@ -132,7 +179,8 @@ def test_flow_assets(tmp_path, monkeypatch, failure):
     assert result["flow_status"] == "completed"
     assert original.read_bytes() == before[0]
     assert json.loads((tmp_path / "karaoke.json").read_text("utf8")) == result["lyrics"]
-    assert result["lyrics"]["segments"][0]["words"][1]["original_start_seconds"] == 1.2
+    assert result["lyrics"]["segments"][0]["words"][1]["original_start_seconds"] == .7
+    assert result["video"]["duration_seconds"] == pytest.approx(3, abs=.05)
     assert "0:00:00.70,0:00:01.50" in original.with_suffix(".ass").read_text("utf8")
     if failure:
         assert assets["failed_stage"] == failure and "video" not in assets

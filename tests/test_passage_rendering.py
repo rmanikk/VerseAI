@@ -35,7 +35,7 @@ class PassageTests(unittest.TestCase):
     def test_repeated_lines_bound_padding(self):
         lines = [word("again", a, b) for a, b in [(0, 1), (1.1, 15), (15.1, 16)]]
         clip = select_section(lines, [], 16, 14)[0]
-        self.assertEqual((clip["start_seconds"], clip["end_seconds"]), (1, 15.1))
+        self.assertEqual((clip["start_seconds"], clip["end_seconds"]), (0, 16))
 
     def test_selection_window_seam(self):
         lines = [dict(word("again", a, b), words=[word("again", a, b)])
@@ -43,11 +43,11 @@ class PassageTests(unittest.TestCase):
         clip = select_section(lines, [], 40, 13)[0]
         self.assertEqual((clip["start_seconds"], clip["end_seconds"]), (16.65, 34.45))
 
-    def test_overlapping_lines_expand_without_rescoring(self):
+    def test_overlapping_lines_expand_and_penalize_overlap(self):
         lines = [word("one", 1, 4), word("two", 3, 16), word("three", 15, 19)]
         clip = select_section(lines, [], 20, 13)[0]
         self.assertEqual((clip["start_seconds"], clip["end_seconds"]), (.65, 19.45))
-        self.assertEqual(clip["score"], round(.48 + .15 * 13/40 + .10 * 3/8, 4))
+        self.assertLess(clip["metadata"]["continuity"], clip["metadata"]["vocal_coverage"])
 
 
 class RenderingTests(unittest.TestCase):
@@ -98,20 +98,22 @@ class RenderingTests(unittest.TestCase):
             out = Path(tmp) / "out.mp4"
             renderer.render("a.wav", dict(duration_seconds=12, segments=segments), out, 360, 640, 24)
             rows = out.with_suffix(".ass").read_text().split("Dialogue: ")[1:]
-        self.assertEqual(len(rows), 7)
+        self.assertEqual(len(rows), 8)
         self.assertIn("0:00:00.00,0:00:00.10", rows[0])
         self.assertIn("0:00:00.16,0:00:01.48", rows[2])
         self.assertIn("0:00:01.48,0:00:03.00", rows[3])
-        self.assertIn("0:00:03.00,0:00:06.00", rows[4])
+        self.assertIn("0:00:03.00,0:00:05.20", rows[4])
+        self.assertIn("0:00:05.20,0:00:06.00", rows[5])
+        self.assertNotIn(r"\kf", rows[5])
         self.assertIn("stay", rows[4])
-        self.assertIn("0:00:07.00,0:00:12.00", rows[6])
-        self.assertIn("here", rows[6])
-        for row in rows[::2]:
+        self.assertIn("0:00:07.00,0:00:12.00", rows[7])
+        self.assertIn("here", rows[7])
+        for row in (rows[0], rows[2], rows[4], rows[7]):
             self.assertNotIn(r"\kf", row)
         self.assertIn(r"\kf6}I", rows[1])
         self.assertIn(r"\kf152}stay", rows[3])
         self.assertIn(r"\t(0,240,\c&H00FFE89C&)", rows[4])
-        self.assertIn(r"\t(2800,3000,\c&H00FFFADB&)", rows[4])
+        self.assertIn(r"\t(2000,2200,\c&H00FFFADB&)", rows[4])
 
     def test_highlight_contrast_scales_with_available_time(self):
         for ms in (20, 60, 120, 200, 400, 700, 1500):

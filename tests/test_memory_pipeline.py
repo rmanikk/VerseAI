@@ -141,12 +141,12 @@ class TranscriptionPipelineTests(unittest.TestCase):
                 patch.object(pipeline, "transcribe", return_value=(segments, meta)),
                 patch.object(pipeline, "align_audio_reference", side_effect=ctc.AlignmentModelUnavailable("missing")),
                 patch.object(pipeline, "render", return_value={"path": "video.mp4"}),
-                patch.object(pipeline, "probe_video", return_value={"duration_seconds": 1}),
+                patch.object(pipeline, "probe_video", return_value={"duration_seconds": 5}),
             ):
                 result = pipeline.process_job(payload, lambda *_: None)
             words = result["lyrics"]["segments"][0]["words"]
             self.assertEqual([w["text"] for w in words], ["I", "love", "you"])
-            self.assertEqual((words[1]["start_seconds"], words[1]["original_start_seconds"]), (.3, 2.3))
+            self.assertEqual((words[1]["start_seconds"], words[1]["original_start_seconds"]), (.3, .3))
             self.assertIn("using transcription timestamps", result["lyrics"]["supplied_lyrics_validation"]["warning"])
             self.assertEqual(result["lyrics"]["alignment_method"], "faster-whisper_attention_alignment")
 
@@ -212,10 +212,10 @@ class PipelineRenderTests(unittest.TestCase):
             with patch.object(pipeline, "align_audio_reference", return_value=(aligned, validation)):
                 result = pipeline.process_job(payload, lambda *_: None)
             timed = result["lyrics"]["segments"][0]["words"][0]
-            self.assertEqual((timed["start_seconds"], timed["end_seconds"]), (.2, .6))
+            self.assertEqual((timed["start_seconds"], timed["end_seconds"]), (.5, .9))
             self.assertEqual((timed["original_start_seconds"], timed["original_end_seconds"]), (.5, .9))
             self.assertEqual(result["lyrics"]["verification"]["status"], "unverified")
             self.assertEqual(result["background_generation"]["provider"], "solid_black")
-            self.assertAlmostEqual(result["video"]["duration_seconds"], 1.2, delta=.25)
+            self.assertAlmostEqual(result["video"]["duration_seconds"], 2, delta=.05)
             ass = (root / "attempt" / "lyric_reel.ass").read_text(encoding="utf-8")
-            self.assertIn("0:00:00.20,0:00:00.60", ass)
+            self.assertIn("0:00:00.50,0:00:00.90", ass)

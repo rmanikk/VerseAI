@@ -162,6 +162,10 @@ def _display_segments(karaoke):
     if visible:
         visible[0]["_display_start"] = 0.
         for current, following in zip(visible, visible[1:]):
+            # Preview the upcoming line during long rests without moving a word cue.
+            gap = following["_display_start"] - current["_display_end"]
+            if gap >= 1.5:
+                following["_display_start"] -= .8
             current["_display_end"] = following["_display_start"]
         visible[-1]["_display_end"] = karaoke.get("duration_seconds", visible[-1]["_display_end"])
     return visible

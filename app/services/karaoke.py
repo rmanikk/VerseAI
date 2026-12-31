@@ -64,7 +64,11 @@ def generate(clip, original, lyrics, verified, probe_video, warnings):
                     remux(original, clip.parent / ASSETS["instrumental"][0], temporary)
                     check_memory("karaoke_validation", affected="karaoke")
                     info = probe_video(temporary)
-                    if (any(info[k] != verified[k] for k in ("width", "height"))
+                    if (any(info.get(k) != verified.get(k) for k in
+                            ("width", "height", "frame_count", "frame_rate", "video_start_seconds"))
+                            or abs(info.get("audio_start_seconds", 0) - verified.get("audio_start_seconds", 0)) > .025
+                            or abs((info.get("audio_stream_duration_seconds") or info["duration_seconds"])
+                                   - lyrics["duration_seconds"]) > .05
                             or abs(info["duration_seconds"] - verified["duration_seconds"]) > .05):
                         raise ValueError("Karaoke video failed comparison with Flow")
                 temporary.replace(destination)

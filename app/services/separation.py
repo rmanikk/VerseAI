@@ -30,6 +30,19 @@ def load_model(path):
     return ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
 
 
+def refine_mask(mask):
+    """Bridge one-frame dips only inside sustained vocal-dominant bins."""
+    import numpy as np
+
+    middle = mask[..., 1:-1]
+    floor = np.minimum(mask[..., :-2], mask[..., 2:])
+    # Require evidence in the current frame too. Leave transients and
+    # weakly classified accompaniment alone. No phase or timing change.
+    strength = np.clip((middle - .25) * 2, 0, 1)
+    middle += .45 * strength * np.maximum(0, floor - middle)
+    mask += mask * mask * (1 - mask)
+
+
 def vocals(samples, model):
     import numpy as np
 
@@ -44,7 +57,7 @@ def vocals(samples, model):
     # Reduce residual energy where UMX already identifies a strong vocal.
     # Quadratic weighting leaves instrument-dominated bins nearly untouched.
     # Residual gain is (1 - mask) * (1 - mask**2), always in [0, 1].
-    mask += mask * mask * (1 - mask)
+    refine_mask(mask)
     spec *= mask[0].transpose(0, 2, 1)
     del mask, prediction, magnitude
     frames = np.fft.irfft(spec).astype("f") * window

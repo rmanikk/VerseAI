@@ -151,7 +151,7 @@ def test_optional_separation_pressure_preserves_flow(tmp_path, monkeypatch, capa
         return {"path": original}
 
     monkeypatch.setattr(pipeline, "render", render)
-    monkeypatch.setattr(pipeline, "probe_video", lambda _: {"duration_seconds": 4})
+    monkeypatch.setattr(pipeline, "probe_video", lambda _: {"duration_seconds": 5})
     def progress(stage, percent):
         if stage == "karaoke_generation":
             capacity.mb = 300

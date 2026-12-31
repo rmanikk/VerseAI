@@ -16,10 +16,12 @@ from app.services.audio_analysis.analyzer import probe, loudness_windows
 from app.services.lyrics.romanizer import romanize_segments
 from app.services.lyrics.language import reference_language
 from app.services.lyrics.verification import verify_reference
-from app.services.lyrics.transcriber import reliable_segments, transcribe, transcribe_for_selection, unload_model
+from app.services.lyrics.transcriber import (
+    TranscriptionError, reliable_segments, transcribe, transcribe_for_selection, unload_model,
+)
 from app.services.memory_monitor import MemoryPressureError, StageMonitor, check_memory, whisper_workspace_mb
 from app.services.synchronization import music
-from app.services.song_selection.selector import select_section
+from app.services.song_selection.selector import MIN_DURATION, expand_window, select_section
 from app.services.synchronization.aligner import normalize_segments
 from app.services.synchronization.ctc_aligner import (
     AlignmentAudioTooLong, AlignmentModelIncompatible, AlignmentModelUnavailable,
@@ -32,13 +34,80 @@ class PipelineError(ValueError):
     code = "PROCESSING_FAILED"
 
 
-def _automatic_lyrics(segments, duration):
-    filtered, quality = reliable_segments(segments, duration)
+def _no_reliable_lyrics(diagnostics):
+    error = PipelineError("No reliable timed lyrics were recognized. Please supply lyrics for this song.")
+    error.code = "NO_RELIABLE_LYRICS"
+    error.recognition = diagnostics
+    return error
+
+
+def _automatic_lyrics(segments, duration, diagnostics=None):
+    stats = diagnostics["passes"][-1] if diagnostics else None
+    filtered, quality = reliable_segments(segments, duration, stats)
     if not filtered:
-        error = PipelineError("No reliable timed lyrics were recognized. Please supply lyrics for this song.")
-        error.code = "NO_RELIABLE_LYRICS"
-        raise error
+        raise _no_reliable_lyrics(diagnostics)
     return filtered, quality
+
+
+def _passage_words(segments, start, end):
+    """Translate owned song words once, before calibration and CTC."""
+    local = []
+    for segment in segments:
+        words = []
+        for word in segment["words"]:
+            a, b = word["start_seconds"], word["end_seconds"]
+            if start <= (a + b) / 2 < end:
+                words.append({**word, "start_seconds": max(0., a - start),
+                              "end_seconds": min(end, b) - start})
+        if words:
+            local.append({**segment, "words": words})
+    return local
+
+
+def _recognize_clip(payload, source, clip, chosen, alternatives, evidence, meta, diagnostics):
+    duration = chosen["end_seconds"] - chosen["start_seconds"]
+    diagnostics["selected_duration_seconds"] = duration
+    stats = {"pass": "clip", "duration_seconds": duration}
+    diagnostics["passes"].append(stats)
+    language = payload.get("language") or settings.language
+    if not language or language.lower() == "auto":
+        language = meta.get("detected_language")
+    try:
+        raw, clip_meta = _transcribe(
+            clip, payload.get("transcription_model") or settings.transcription_model,
+            settings.model_dir, settings.transcription_compute_type, language, initial_prompt=None,
+        )
+    except TranscriptionError as exc:
+        if exc.code != "TRANSCRIPTION_FAILED" or not evidence:
+            raise
+        stats["error"] = exc.code
+        raw, clip_meta = [], {}
+    stats["detected_language"] = clip_meta.get("detected_language")
+    segments, quality = reliable_segments(raw, duration, stats)
+    if segments:
+        diagnostics["outcome"] = "clip"
+        return chosen, segments, quality, clip_meta
+
+    # No more inference. Only automatically ranked passages may change.
+    diagnostics["recovery_attempted"] = bool(evidence)
+    for rank, candidate in enumerate(alternatives, 1):
+        start, end = candidate["start_seconds"], candidate["end_seconds"]
+        local = _passage_words(evidence, start, end)
+        stats = {"pass": "recovery", "rank": rank, "duration_seconds": end - start}
+        diagnostics["passes"].append(stats)
+        segments, quality = reliable_segments(local, end - start, stats, recovery=True)
+        if not segments:
+            continue
+        if candidate != chosen:
+            _extract_canonical_clip(source, clip, start, end - start)
+            diagnostics["another_passage_selected"] = True
+        detected = segments[0].get("window_language") or meta.get("detected_language") or language
+        stats["detected_language"] = detected
+        diagnostics.update(outcome="recovered", selected_duration_seconds=end - start)
+        quality["status"] = "partial"
+        return candidate, segments, quality, {**meta, "detected_language": detected}
+
+    raise _no_reliable_lyrics(diagnostics)
 
 
 def _prepare_reference(payload):
@@ -222,6 +291,8 @@ def _run_job(payload, progress):
             "memory_scope": "python_process_only_excludes_ffmpeg",
             "stages": monitor.stages,
         }
+        if getattr(exc, "recognition", None):
+            exc.processing_diagnostics["automatic_lyrics"] = exc.recognition
         if isinstance(exc, MemoryPressureError):
             exc.processing_diagnostics["memory"] = exc.details
         raise
@@ -261,7 +332,7 @@ def _build_flow(payload, progress, cleanup):
     progress("audio_analysis", 12)
 
     explicit = payload.get("start_seconds") is not None
-    target_duration = min(60.0, float(payload.get("target_duration_seconds", 60.0)))
+    target_duration = max(MIN_DURATION, min(60.0, float(payload.get("target_duration_seconds", 60.0))))
     # Reject invalid selections before loading a model or decoding the song.
     if explicit:
         start, end = float(payload["start_seconds"]), float(payload["end_seconds"])
@@ -272,7 +343,9 @@ def _build_flow(payload, progress, cleanup):
         if end - start > target_duration + 0.001:
             raise PipelineError("The explicit section exceeds target_duration_seconds.")
     supplied_lyrics, display_lyrics, supplied_language, language_origin = _prepare_reference(payload)
-    lyrics_prompt = None
+    evidence, selection_meta = [], {}
+    recognition = {"passes": [], "outcome": "no_reliable_lyrics",
+                   "recovery_attempted": False, "another_passage_selected": False}
     full_aligned = None
     full_alignment_validation = None
     if supplied_lyrics:
@@ -296,12 +369,19 @@ def _build_flow(payload, progress, cleanup):
             raise PipelineError("Admin-selected timestamps are outside the audio duration.")
         if end - offset > target_duration + 0.001:
             raise PipelineError("The explicit section exceeds target_duration_seconds.")
+        requested = (offset, end)
+        phrases = [(s["start_seconds"], s["end_seconds"]) for s in full_aligned or []
+                   if s.get("start_seconds") is not None and s.get("end_seconds") is not None]
+        if end - offset < MIN_DURATION:
+            offset, end = expand_window(offset, end, full_duration, phrases)
         chosen = {
             "start_seconds": offset,
             "end_seconds": end,
             "duration_seconds": end - offset,
             "score": None,
-            "metadata": {"method": "admin_timestamp", "timestamps_honored": True},
+            "metadata": {"method": "admin_timestamp", "timestamps_honored": requested == (offset, end),
+                         "leading_padding_seconds": requested[0] - offset,
+                         "trailing_padding_seconds": end - requested[1]},
         }
         alternatives = []
         selection_transcription = None
@@ -347,7 +427,14 @@ def _build_flow(payload, progress, cleanup):
                 settings.transcription_compute_type,
                 payload.get("language") or settings.language or None,
             )
-            full_segments, _ = _automatic_lyrics(full_segments, full_duration)
+            recognition["passes"].append({
+                "pass": "selection", "detected_language": selection_meta.get("detected_language"),
+                "languages": selection_meta.get("selection_languages", []),
+                "raw_segments": selection_meta.get("raw_segments", len(full_segments)),
+                "raw_words": selection_meta.get("raw_words"),
+            })
+            full_segments, _ = _automatic_lyrics(full_segments, full_duration, recognition)
+            evidence = full_segments
 
         progress("section_selection", 46)
         windows = loudness_windows(source, full_duration)
@@ -372,6 +459,8 @@ def _build_flow(payload, progress, cleanup):
         end = float(chosen["end_seconds"])
         selection_transcription = {
             "engine": selection_meta.get("engine"),
+            # Keep the full ranking out of the lyric stream and repeated section metadata.
+            "evaluated": chosen["metadata"].pop("evaluated", []),
             "model": selection_meta.get("model"),
             "model_revision": selection_meta.get("model_revision"),
             "language": selection_meta.get("detected_language"),
@@ -453,15 +542,18 @@ def _build_flow(payload, progress, cleanup):
     else:
         progress("transcription", 60 if not explicit else 42)
 
-        segments, transcription_meta = _transcribe(
-            clip,
-            payload.get("transcription_model") or settings.transcription_model,
-            settings.model_dir,
-            settings.transcription_compute_type,
-            payload.get("language") or settings.language or None,
-            initial_prompt=lyrics_prompt,
+        chosen, segments, quality, transcription_meta = _recognize_clip(
+            payload, source, clip, chosen, alternatives, evidence, selection_meta, recognition,
         )
-        segments, quality = _automatic_lyrics(segments, duration)
+        del evidence
+        offset, end = chosen["start_seconds"], chosen["end_seconds"]
+        duration = end - offset
+        quality.update(recognition)
+        if recognition["recovery_attempted"]:
+            selection_transcription["purpose"] = "selection_and_lyric_recovery"
+        if recognition["another_passage_selected"]:
+            chosen["metadata"]["reason"] = "highest_ranked_with_scored_recovery_words"
+            chosen["metadata"]["candidate_count"] = len(selection_transcription["evaluated"])
         quality["mean_word_confidence"] = _mean_word_confidence(segments)
         transcription_meta["automatic_lyrics"] = quality
 
@@ -515,6 +607,8 @@ def _build_flow(payload, progress, cleanup):
             "warning": alignment_warning,
         }
 
+    if full_duration < MIN_DURATION:
+        chosen["metadata"]["limitation"] = "source_shorter_than_minimum"
     karaoke["duration_seconds"] = duration
     karaoke["source_start_seconds"] = offset
     karaoke["selected_section"] = chosen
@@ -553,8 +647,11 @@ def _build_flow(payload, progress, cleanup):
     progress("output_validation", 94)
     verified = probe_video(video["path"])
     difference = abs(verified["duration_seconds"] - duration)
-    tolerance = max(0.25, duration * 0.01)
-    if difference > tolerance:
+    tolerance = max(.05, 1 / (payload.get("fps") or settings.video_fps))
+    streams = [verified.get(key) for key in ("audio_stream_duration_seconds", "video_stream_duration_seconds")]
+    if (difference > tolerance
+            or any(abs(value - duration) > tolerance for value in streams if value is not None)
+            or (full_duration >= MIN_DURATION and verified["duration_seconds"] < MIN_DURATION)):
         raise PipelineError(
             f"Rendered video duration mismatch ({verified['duration_seconds']:.3f}s; selected {duration:.3f}s)."
         )
@@ -571,7 +668,7 @@ def _build_flow(payload, progress, cleanup):
     if not supplied_lyrics and alignment_warning:
         warnings.append(alignment_warning)
     if not explicit:
-        warnings.append("Automatic passage selection uses vocal transcript continuity and loudness; it does not infer chorus labels or emotional peaks.")
+        warnings.append("Automatic selection uses timed lyric coverage, recurring phrases and audio energy. Chorus labels are unverified.")
     if karaoke["uncertain_word_count"]:
         warnings.append("Some recognized words have low model confidence; review uncertain markers before publishing.")
     if supplied_lyrics:
@@ -619,7 +716,7 @@ def probe_video(path):
     try:
         result = subprocess.run(
             [settings.ffprobe, "-v", "error", "-show_entries",
-             "format=duration:stream=codec_type,width,height,duration", "-of", "json", str(path)],
+             "format=duration:stream=codec_type,width,height,duration,nb_frames,avg_frame_rate,start_time", "-of", "json", str(path)],
             capture_output=True, text=True, timeout=30, check=True,
         )
         data = json.loads(result.stdout)
@@ -645,6 +742,10 @@ def probe_video(path):
             "has_audio": audio_stream is not None,
             "video_stream_duration_seconds": video_duration,
             "audio_stream_duration_seconds": audio_duration,
+            "frame_count": video_stream.get("nb_frames"),
+            "frame_rate": video_stream.get("avg_frame_rate"),
+            "audio_start_seconds": float(audio_stream.get("start_time") or 0),
+            "video_start_seconds": float(video_stream.get("start_time") or 0),
         }
     except Exception as exc:
         raise PipelineError("Rendered output failed FFprobe validation.") from exc

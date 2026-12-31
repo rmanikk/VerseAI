@@ -1,6 +1,8 @@
 """Lazy CPU-first Faster-Whisper adapter with singing-aware decoding defaults."""
 
 import logging
+import math
+from collections import Counter
 import subprocess
 import tempfile
 import threading
@@ -97,7 +99,7 @@ def _transcribe(path, model_name, model_dir, compute_type, language=None, initia
             words = []
             for word in segment.words or []:
                 probability = getattr(word, "probability", None)
-                confidence = max(0.0, min(1.0, float(probability))) if probability is not None else None
+                confidence = float(probability) if probability is not None else None
                 words.append({
                     "text": str(word.word).strip(),
                     "start_seconds": float(word.start),
@@ -140,37 +142,69 @@ def _transcribe(path, model_name, model_dir, compute_type, language=None, initia
         }
 
 
-def reliable_segments(segments, duration):
+def reliable_segments(segments, duration, stats=None, *, recovery=False):
     """Keep timed evidence only. Never fill gaps with the decoder's line text."""
     kept = []
     omitted = uncertain = 0
+    rejected = Counter()
+    candidates = empty = 0
     for segment in segments:
         words = segment.get("words") or []
         score = segment.get("log_probability")
         silence = segment.get("no_speech_probability") or 0
-        # Reject repetitive decoding loops even after Whisper exhausts its retries.
-        if (not words or silence > settings.whisper_no_speech_threshold
-                or (segment.get("compression_ratio") or 0) > 2.4
-                or (score is not None and score < settings.whisper_log_prob_threshold)):
-            omitted += len(words) or 1
+        candidates += len(words)
+        if not words:
+            empty += 1
+            omitted += 1
+            continue
+        tokens = [w["text"].casefold().strip(" .,!?।") for w in words]
+        loop = len(tokens) >= 6 and any(
+            tokens == tokens[:size] * (len(tokens) // size)
+            for size in range(1, len(tokens) // 3 + 1) if len(tokens) % size == 0
+        )
+        reason = None
+        if not math.isfinite(silence) or silence > settings.whisper_no_speech_threshold:
+            reason = "no_speech"
+        elif (segment.get("compression_ratio") or 0) > 2.4 or loop:
+            reason = "repetition"
+        elif score is not None and (not math.isfinite(score) or score < settings.whisper_log_prob_threshold):
+            reason = "low_log_probability"
+        if reason:
+            rejected[reason] += len(words)
+            omitted += len(words)
             continue
         valid = []
         for word in words:
             start, end = word.get("start_seconds"), word.get("end_seconds")
             confidence = word.get("confidence")
-            if (start is None or end is None or not 0 <= start < end or start >= duration
-                    or not any(c.isalnum() for c in word["text"])
-                    or (confidence is not None and not settings.uncertain_word_threshold <= confidence <= 1)):
+            if (start is None or end is None or not math.isfinite(start) or not math.isfinite(end)
+                    or max(0, start) >= min(duration, end)):
+                reason = "invalid_time"
+            elif not any(c.isalnum() for c in word["text"]):
+                reason = "non_lexical"
+            elif recovery and confidence is None:
+                reason = "missing_confidence"
+            elif confidence is not None and not settings.uncertain_word_threshold <= confidence <= 1:
+                reason = "low_confidence"
+            else:
+                reason = None
+            if reason:
+                rejected[reason] += 1
                 omitted += 1
                 continue
             doubtful = bool(confidence is None or segment.get("uncertain") or word.get("uncertain"))
             uncertain += int(doubtful)
-            valid.append({**word, "end_seconds": min(duration, end), "uncertain": doubtful})
+            valid.append({**word, "start_seconds": max(0., start),
+                          "end_seconds": min(duration, end), "uncertain": doubtful})
         if valid:
             kept.append({**segment, "words": valid,
                          "text": " ".join(w["text"] for w in valid),
                          "start_seconds": min(w["start_seconds"] for w in valid),
                          "end_seconds": max(w["end_seconds"] for w in valid)})
+    if stats is not None:
+        stats.update(segments=len(segments), empty_segments=empty, candidate_words=candidates,
+                     accepted_words=candidates - sum(rejected.values()),
+                     rejected_words=sum(rejected.values()), rejection_reasons=dict(rejected))
     return kept, {"status": "partial" if omitted or uncertain else "recognized",
                   "omitted_items": omitted, "uncertain_words": uncertain}
 
@@ -187,10 +221,11 @@ def transcribe_for_selection(path, duration, work_dir, model_name, model_dir, co
     """Bound ASR input memory during the song-wide section-selection pass.
 
     Overlap is used for context; midpoint ownership removes duplicate words
-    at seams. This is a selection hint, never the final lyric source.
+    at seams. Keep window language for passage-specific recovery.
     """
     core, context = 30.0, 2.0
     output, languages, load_seconds = [], set(), None
+    raw_segments = raw_words = 0
     with tempfile.TemporaryDirectory(dir=work_dir) as tmp:
         clip = Path(tmp) / "selection.wav"
         for start in range(0, int(duration) + 1, int(core)):
@@ -210,17 +245,22 @@ def transcribe_for_selection(path, duration, work_dir, model_name, model_dir, co
             if meta.get("detected_language"):
                 languages.add(meta["detected_language"])
             for segment in segments:
+                raw_segments += 1
+                raw_words += len(segment.get("words") or [])
                 words = []
                 for word in segment.get("words", []):
-                    a, b = left + word["start_seconds"], left + word["end_seconds"]
+                    a = max(0., left + word["start_seconds"])
+                    b = min(duration, left + word["end_seconds"])
                     if start <= (a + b) / 2 < end:
                         words.append({**word, "start_seconds": a, "end_seconds": b})
                 if words:
-                    output.append({**segment, "text": " ".join(w["text"] for w in words),
+                    output.append({**segment, "window_language": meta.get("detected_language"),
+                                   "text": " ".join(w["text"] for w in words),
                                    "start_seconds": min(w["start_seconds"] for w in words),
                                    "end_seconds": max(w["end_seconds"] for w in words), "words": words})
             del segments
     return output, {"engine": "faster-whisper", "model": model_name,
+                    "raw_segments": raw_segments, "raw_words": raw_words,
                     "detected_language": next(iter(languages)) if len(languages) == 1 else None,
                     "selection_languages": sorted(languages),
                     "model_last_load_seconds": load_seconds,
